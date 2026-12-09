@@ -165,12 +165,16 @@ SQL text bindings replace lone UTF-16 surrogates in IDs with U+FFFD. Both SQL st
 - A sweep deletes expired rows, including rows that no one reads again. Each store instance runs at most one sweep per `intervalSeconds` (default 300). Any `get`, `getMany` or `store` call can start it. The call does not wait for it. A failed sweep is logged at `error` level and does not fail the call.
 - A sweep deletes in batches of `batchSize` rows (default 1,000). When a batch is full, it runs another at once, up to `maxBatches` batches per sweep (default 10).
 - The `expirySweep` constructor option holds these settings, for example `expirySweep: { intervalSeconds: 60 }`. `intervalSeconds` must be finite. `expirySweep: false` turns the sweep off; then expired rows stay in the table (reads still skip them) until something else deletes them.
-- Each batch selects its rows with `FOR UPDATE SKIP LOCKED`. So sweeps from several processes do not block each other, readers or writers.
+- Each batch selects its rows with `FOR UPDATE SKIP LOCKED`. So sweeps from several processes do not block each other, and reads never wait for a sweep. A `store` into a row that a batch has locked waits only for that one DELETE statement.
 - A partial index on `expires_at` (where it is not null) keeps each batch from scanning the whole table.
 - Change detection treats an expired row as absent, so the next `store` into its slot reports `is-new`.
 - Expiry only removes rows. Freshness and `maxStale` decide which entries the cache serves.
 
-When the store initializes on an existing table, it adds the `expires_at` column if it is missing. Old rows get null, so they never expire; a new `store` of the same slot sets its expiry. If the index is missing, the store builds it with `CREATE INDEX CONCURRENTLY`, so writes are not blocked, and initialization does not wait for the build. A failed concurrent build leaves an invalid index. The store logs a warning when it finds one. If no build is running, drop the index so the next start rebuilds it.
+When the store initializes on an existing table, it adds the `expires_at` column if it is missing. Old rows get null, so they never expire; a new `store` of the same slot sets its expiry. The `ALTER TABLE` waits at most 5 seconds for its lock, so it cannot hold up other queries for long, and initialization retries after a timeout. Initialization runs a statement that takes a strong table lock only when its column or index is missing.
+
+If the index is missing, the store builds it with `CREATE INDEX CONCURRENTLY`, so writes are not blocked, and initialization does not wait for the build. A failed or interrupted build leaves an invalid index; the next start drops it and builds it again. An advisory lock makes sure only one process builds the index at a time. Until the index is valid, each sweep scans the table.
+
+During a rolling deploy, processes on an older version still write rows. Their updates keep a row's old `expires_at`, and their inserts set none. This can only cause early cache misses or rows that never expire; it never serves wrong data.
 
 If you pass `assumeIsInitialized: true`, create both yourself before you deploy:
 

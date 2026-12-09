@@ -66,6 +66,26 @@ function makeEntry(
   };
 }
 
+/** Creates the table as versions before `expires_at` did, with one row. */
+async function createOldTable(fixture: {
+  pool: pg.Pool;
+  schemaName: string;
+  qualified: string;
+}) {
+  await fixture.pool.query(`create schema "${fixture.schemaName}"`);
+  await fixture.pool.query(`create table ${fixture.qualified} (
+    resource_id text not null,
+    vary jsonb not null,
+    entry jsonb not null,
+    primary key (resource_id, vary)
+  )`);
+  await fixture.pool.query(
+    `insert into ${fixture.qualified} (resource_id, vary, entry)
+     values ($1, '{}'::jsonb, $2::jsonb)`,
+    ["old", JSON.stringify(makeEntry("old"))],
+  );
+}
+
 function isSweepStatement(text: string) {
   return /^\s*delete\b/i.test(text) && /skip locked/i.test(text);
 }
@@ -479,7 +499,8 @@ describe(
         assert.equal(fixture.sweepCount(), 1);
         assert.equal(await fixture.rowCount("old"), 1);
 
-        // A second store on the same table finds the column and the index.
+        // A second store on the same table finds the column and both
+        // indexes, so it runs no statement that takes a strong table lock.
         const before = fixture.queries.length;
         const second = fixture.createStore();
         assert.equal((await second.get("old", noParams)).length, 1);
@@ -487,8 +508,123 @@ describe(
         assert.equal(
           fixture.queries
             .slice(before)
-            .some((text) => /alter table|create index concurrently/i.test(text)),
+            .some((text) => /alter table|create index/i.test(text)),
           false,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("expires an entry at once for 0, negative and -Infinity limits", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore({ expirySweep: false });
+        await store.store([
+          { entry: makeEntry("zero"), maxStoreForSeconds: 0 },
+          { entry: makeEntry("negative"), maxStoreForSeconds: -5 },
+          { entry: makeEntry("minus-infinity"), maxStoreForSeconds: -Infinity },
+          { entry: makeEntry("huge-negative"), maxStoreForSeconds: -1e300 },
+        ]);
+        const result = await store.getMany(
+          ["zero", "negative", "minus-infinity", "huge-negative"].map(
+            (id) => ({ id, params: noParams }),
+          ),
+        );
+        assert.deepEqual(result, [[], [], [], []]);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("rebuilds an invalid expires_at index left by a failed build", async () => {
+      const fixture = expiryFixture();
+      try {
+        const first = fixture.createStore();
+        await first.get("a", noParams);
+        await first[Symbol.asyncDispose]();
+        // Mark the index invalid, as a failed CONCURRENTLY build leaves it.
+        await fixture.pool.query(
+          `update pg_index set indisvalid = false where indexrelid = to_regclass($1)`,
+          [`"${fixture.schemaName}"."${fixture.tableName}_expires_at_idx"`],
+        );
+        assert.equal(await fixture.expiresAtIndexIsValid(), false);
+
+        const second = fixture.createStore();
+        await second.get("a", noParams);
+        await second[Symbol.asyncDispose]();
+        assert.equal(await fixture.expiresAtIndexIsValid(), true);
+        assert.ok(
+          fixture.queries.some((text) => /drop index concurrently/i.test(text)),
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("lets processes start together on an existing table: one index build, no stall", async () => {
+      const fixture = expiryFixture();
+      try {
+        await createOldTable(fixture);
+        const stores = Array.from({ length: 4 }, () => fixture.createStore());
+        // Every store initializes and serves reads.
+        const reads = await Promise.all(
+          stores.map((store) => store.get("old", noParams)),
+        );
+        assert.ok(reads.every((entries) => entries.length === 1));
+        await Promise.all(stores.map((store) => store[Symbol.asyncDispose]()));
+
+        assert.equal(await fixture.expiresAtIndexIsValid(), true);
+        assert.equal(
+          fixture.queries.filter((text) =>
+            /create index concurrently/i.test(text),
+          ).length,
+          1,
+        );
+        assert.deepEqual(
+          fixture.logs.filter(({ level }) => level === "error"),
+          [],
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("waits for the index build when disposed before initialization finishes", async () => {
+      const fixture = expiryFixture();
+      try {
+        await createOldTable(fixture);
+        const store = fixture.createStore();
+        await store[Symbol.asyncDispose]();
+        assert.equal(await fixture.expiresAtIndexIsValid(), true);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("retries initialization when the ALTER TABLE times out waiting for a lock", async () => {
+      const fixture = expiryFixture();
+      try {
+        await createOldTable(fixture);
+        // An open transaction that read the table holds a lock that the
+        // ALTER TABLE must wait for.
+        const holder = await fixture.pool.connect();
+        try {
+          await holder.query("begin");
+          await holder.query(`select 1 from ${fixture.qualified} limit 1`);
+          const store = fixture.createStore({ expirySweep: false });
+          const read = store.get("old", noParams);
+          // Hold the lock past one 5-second lock_timeout.
+          await sleep(6_000);
+          await holder.query("commit");
+          assert.equal((await read).length, 1);
+        } finally {
+          holder.release();
+        }
+        assert.ok(
+          fixture.logs.some(({ message }) =>
+            message.startsWith("initialization timed out waiting for a lock"),
+          ),
         );
       } finally {
         await fixture.cleanup();
