@@ -41,9 +41,15 @@ const emptyRequest = { params: {}, directives: {} } as const;
  * sub-producer whose count disagrees with its slice rejects the invocation, so a
  * resolved result array is dense.
  */
-const slots = (results: readonly ({ content: string } | Error)[]) =>
+const slots = (
+  results: readonly ({ content: string } | { error: Error } | Error)[],
+) =>
   Array.from(results, (it) =>
-    it instanceof Error ? `!${it.message}` : it.content,
+    it instanceof Error
+      ? `!${it.message}`
+      : "error" in it
+        ? `!!${it.error.message}`
+        : it.content,
   );
 
 describe("bulkProducerByIdType", () => {

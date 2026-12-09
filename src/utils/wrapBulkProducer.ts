@@ -25,6 +25,7 @@ import {
 import { normalizeVary } from "./normalization.js";
 import {
   completeRequest,
+  isFailedPrimaryProducerResult,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
 } from "./requestPairedProducerUtils.js";
@@ -45,6 +46,7 @@ import {
   type LooseEntryFor,
   type LooseLookupResultFor,
   type LooseRequestFor,
+  type LooseAnswerFor,
   type LooseResultFor,
   type WrapProducerOptions,
   type OnStore,
@@ -78,7 +80,7 @@ export type LooseBulkProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly LooseRequestFor<RT, Params>[],
-) => Promise<(LooseResultFor<RT, Validators, Params> | ErrorType)[]>;
+) => Promise<(LooseAnswerFor<RT, Validators, Params, ErrorType> | ErrorType)[]>;
 
 /**
  * What {@link wrapBulkProducer} returns. Named because it is spelled both in the
@@ -207,14 +209,15 @@ export function wrapBulkProducer<
   type CoveredRequest = Parameters<typeof producer>[0][number];
   type LooseRequest = LooseRequestFor<RT, Params>;
   type LooseResult = LooseResultFor<RT, Validators, Params>;
+  type LooseAnswer = LooseAnswerFor<RT, Validators, Params, ErrorType>;
   type LooseEntry = LooseEntryFor<RT, Validators, Params>;
   type LooseLookupResult = LooseLookupResultFor<RT, Validators, Params>;
 
   const callProducerAndLog = async (
     reqs: readonly CoveredRequest[],
-  ): Promise<(LooseResult | ErrorType)[]> => {
+  ): Promise<(LooseAnswer | ErrorType)[]> => {
     logTrace("contacting bulk producer", { reqs });
-    let responses: (LooseResult | ErrorType)[];
+    let responses: (LooseAnswer | ErrorType)[];
     try {
       responses = await producer(reqs);
     } catch (error: unknown) {
@@ -291,9 +294,9 @@ export function wrapBulkProducer<
       };
 
       const reqs = requestItems.map((it) => it.req);
-      let requestPairedProducerResults: (LooseResult | ErrorType)[];
+      let answers: (LooseAnswer | ErrorType)[];
       try {
-        requestPairedProducerResults = await callProducerAndLog(reqs);
+        answers = await callProducerAndLog(reqs);
         // A producer whose results do not line up 1:1 with the requests it was
         // given violated its contract, and the positional (result, request)
         // pairing is no longer trustworthy -- a dropped middle element would
@@ -308,12 +311,10 @@ export function wrapBulkProducer<
         // object and every `ErrorType` an `Error` -- so it is unambiguously a
         // contract violation, not a value a producer meant to return.
         if (
-          requestPairedProducerResults.length !== reqs.length ||
-          requestPairedProducerResults.some((r) => r === undefined)
+          answers.length !== reqs.length ||
+          answers.some((r) => r === undefined)
         ) {
-          const defined = requestPairedProducerResults.filter(
-            (r) => r !== undefined,
-          ).length;
+          const defined = answers.filter((r) => r !== undefined).length;
           throw new Error(
             `wrapBulkProducer: producer returned ${String(defined)} ` +
               `results for ${String(reqs.length)} requests. Every request must receive exactly ` +
@@ -324,12 +325,26 @@ export function wrapBulkProducer<
         publishProduce("error", reqs.length);
         throw error;
       }
+      // From here on, a failed primary's slot holds its error, so every later
+      // step (the produce message's failed count, each caller's fallback or
+      // error) treats it like an Error slot. Its supplementals are stored
+      // with the other results' resources.
+      const failedPrimarySupplementals = answers.flatMap((answer) =>
+        isFailedPrimaryProducerResult(answer)
+          ? answer.supplementalResources
+          : [],
+      );
+      const requestPairedProducerResults: (LooseResult | ErrorType)[] =
+        answers.map((answer) =>
+          isFailedPrimaryProducerResult(answer) ? answer.error : answer,
+        );
       publishProduce("success");
 
       // Extract all resources to store (main resources + supplemental resources),
-      // but NOT requests that failed.
-      const resourcesToStore = zip2(requestPairedProducerResults, reqs).flatMap(
-        ([result, req]) =>
+      // but NOT requests that failed. A failed primary adds only its
+      // supplementals.
+      const resourcesToStore = [
+        ...zip2(requestPairedProducerResults, reqs).flatMap(([result, req]) =>
           result instanceof Error
             ? []
             : requestPairedProducerResultToResources<
@@ -337,7 +352,9 @@ export function wrapBulkProducer<
                 Validators,
                 Params
               >(result, req.id),
-      );
+        ),
+        ...failedPrimarySupplementals,
+      ];
 
       logTrace(`attempting to store resources from bulk producer response`, {
         resourcesToStore,

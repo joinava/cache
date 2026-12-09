@@ -28,6 +28,7 @@ import type {
   Entry,
   EntryForId,
   Logger,
+  FailedPrimaryProducerResult,
   RequestPairedProducerResult,
   Vary,
   PartialReadonlyConsumerRequest,
@@ -45,6 +46,7 @@ import {
 } from "./cacheHelpers.js";
 import {
   completeRequest,
+  isFailedPrimaryProducerResult,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
 } from "./requestPairedProducerUtils.js";
@@ -143,6 +145,9 @@ export type WrapProducerOptions<
  * Note: {@link RequestPairedProducerResult} already allows
  * `supplementalResources` from ANY spec variant, so (e.g.) a `site_day`
  * producer can still attach `business_slice` supplementals.
+ *
+ * A producer may also return a {@link FailedPrimaryProducerResult}: the
+ * primary failed, but its supplementals are stored.
  */
 export type ResourceTypeProducer<
   RT extends ResourceTypes,
@@ -152,12 +157,13 @@ export type ResourceTypeProducer<
 > = (
   req: ReadonlyConsumerRequest<Params, IdOfResourceType<RT[K]>>,
 ) => Promise<
-  RequestPairedProducerResult<
-    SpecOf<RT>,
-    Validators,
-    Params,
-    IdOfResourceType<RT[K]>
-  >
+  | RequestPairedProducerResult<
+      SpecOf<RT>,
+      Validators,
+      Params,
+      IdOfResourceType<RT[K]>
+    >
+  | FailedPrimaryProducerResult<SpecOf<RT>, Validators, Params>
 >;
 
 /**
@@ -286,6 +292,19 @@ export type LooseResultFor<
 > = RequestPairedProducerResult<SpecOf<RT>, Validators, Params>;
 
 /**
+ * What an id-erased producer may answer for one request: a result, or a
+ * {@link FailedPrimaryProducerResult} whose `error` has type `ErrorType`.
+ */
+export type LooseAnswerFor<
+  RT extends ResourceTypes,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error = Error,
+> =
+  | LooseResultFor<RT, Validators, Params>
+  | FailedPrimaryProducerResult<SpecOf<RT>, Validators, Params, ErrorType>;
+
+/**
  * The internal, id-erased shape all wrapper plumbing dispatches through.
  * SAFETY: the producer is only invoked after (a) `cache.classify(req.id)`
  * succeeds and (b) the coverage check confirms the classified type is one the
@@ -299,7 +318,7 @@ export type LooseProducer<
   Params extends AnyParams,
 > = (
   req: LooseRequestFor<RT, Params>,
-) => Promise<LooseResultFor<RT, Validators, Params>>;
+) => Promise<LooseAnswerFor<RT, Validators, Params>>;
 
 /**
  * Snapshots a producer's declared covered set for the coverage check: a `Set`
@@ -577,7 +596,7 @@ export default function wrapProducer<
 
   const callProducerAndLog = async (req: LooseRequest) => {
     logTrace("contacting producer", req);
-    let resp: LooseResult;
+    let resp: LooseAnswerFor<RT, Validators, Params>;
     try {
       resp = await looseProducer(req);
     } catch (error: unknown) {
@@ -676,7 +695,7 @@ export default function wrapProducer<
       resourceType: string,
     ) => {
       const start = performance.now();
-      let requestPairedResult: LooseResult;
+      let answer: LooseAnswerFor<RT, Validators, Params>;
 
       const publishProduce = (outcome: "success" | "error") => {
         // `publish` would discard the message, but not before the argument was
@@ -697,20 +716,25 @@ export default function wrapProducer<
       };
 
       try {
-        requestPairedResult = await callProducerAndLog(req);
+        answer = await callProducerAndLog(req);
       } catch (error) {
         publishProduce("error");
         throw error;
       }
-      publishProduce("success");
+      // A failed primary is a failed request, but its supplementals are still
+      // stored below, before its error is thrown.
+      publishProduce(
+        isFailedPrimaryProducerResult(answer) ? "error" : "success",
+      );
 
       logTrace(`attempting to store response.`);
       // Share one fallback date with the actual write and any later pending
       // lookup. Lazy normalization must not reset the resource's age.
       const now = new Date();
-      const resources = requestPairedProducerResultToResources(
-        requestPairedResult,
-        req.id,
+      const resources = (
+        isFailedPrimaryProducerResult(answer)
+          ? answer.supplementalResources
+          : requestPairedProducerResultToResources(answer, req.id)
       ).map((resource) => ({ ...resource, date: resource.date ?? now }));
       const stored = Promise.try(() => cache.store(resources)).then(() => {
         logTrace(`successfully stored producer's response`);
@@ -721,7 +745,11 @@ export default function wrapProducer<
 
       pendingResources.track(resources, stored, now);
 
-      return { result: requestPairedResult, stored };
+      if (isFailedPrimaryProducerResult(answer)) {
+        // Every attached caller handles this like a thrown producer error.
+        throw answer.error;
+      }
+      return { result: answer, stored };
     },
     collapseOverlappingRequestsTime * 1000,
     // The key covers the full request (id, params, directives) but not the

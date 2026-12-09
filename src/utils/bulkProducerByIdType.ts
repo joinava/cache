@@ -28,6 +28,7 @@ import type {
   AnyParams,
   AnyValidators,
   ReadonlyConsumerRequest,
+  FailedPrimaryProducerResult,
   RequestPairedProducerResult,
 } from "../types/index.js";
 import { resolveCoveredSubProducer } from "./producerByIdType.js";
@@ -39,7 +40,7 @@ import {
   coveredTypes,
   emptyProducersRecordMessage,
   type LooseRequestFor,
-  type LooseResultFor,
+  type LooseAnswerFor,
 } from "./wrapProducer.js";
 
 /**
@@ -52,7 +53,7 @@ import {
  * Error elements mark per-request failures.
  *
  * The result type is a flat array of (RequestPairedProducerResult |
- * ErrorType): each element is a discriminated union over the type's spec, so
+ * FailedPrimaryProducerResult | ErrorType): each element is a discriminated union over the type's spec, so
  * each (id, content) pair must internally agree, but the type system does
  * not require the i'th result element to align with the i'th request's id at
  * the call site (which would require gnarly mapped-tuple typing). When
@@ -75,6 +76,7 @@ export type BulkResourceTypeProducer<
         Params,
         IdOfResourceType<RT[K]>
       >
+    | FailedPrimaryProducerResult<SpecOf<RT>, Validators, Params, ErrorType>
     | ErrorType
   )[]
 >;
@@ -177,7 +179,7 @@ export function bulkProducerByIdType<
   const classifierEntries = resourceTypesEntries(resourceTypes);
 
   type LooseRequest = LooseRequestFor<RT, Params>;
-  type LooseResult = LooseResultFor<RT, Validators, Params>;
+  type LooseAnswer = LooseAnswerFor<RT, Validators, Params>;
 
   const dispatchingProducer = async (reqs: readonly LooseRequest[]) => {
     // Throws UnroutableIdError on the first id that doesn't classify to exactly
@@ -201,7 +203,7 @@ export function bulkProducerByIdType<
     // every group fills its whole slice (count-checked below), so this is dense
     // by the time it is returned.
     // oxlint-disable-next-line unicorn/no-new-array -- intentional preallocation; filled by index below
-    const results: (LooseResult | Error)[] = new Array(reqs.length);
+    const results: (LooseAnswer | Error)[] = new Array(reqs.length);
 
     await Promise.all(
       [...Map.groupBy(classified, (it) => it.resourceType).entries()].map(
@@ -220,7 +222,7 @@ export function bulkProducerByIdType<
           // with it, discarding the other resource types' already-computed
           // results and their store, for exactly the failure this helper
           // promises to isolate to one type's slots.
-          let subResults: readonly (LooseResult | Error)[];
+          let subResults: readonly (LooseAnswer | Error)[];
           try {
             subResults = await subProducer(entries.map((it) => it.req));
           } catch (error: unknown) {
