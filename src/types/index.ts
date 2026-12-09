@@ -29,6 +29,7 @@ export type {
   Vary,
 } from "./04_ProducerResult.js";
 export type {
+  FailedPrimaryProducerResult,
   RequestPairedProducer,
   RequestPairedProducerResult,
 } from "./05_RequestPairedProducer.js";

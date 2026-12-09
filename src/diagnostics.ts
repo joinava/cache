@@ -403,11 +403,13 @@ export function publishCacheProduce(message: CacheProduceMessage): void {
 }
 
 /**
- * Name of the diagnostics channel that fires once per entry passed to
- * `Cache.store()`, reporting how the entry's value relates to what was
+ * Name of the diagnostics channel that fires once per entry that
+ * `Cache.store()` passes to its backing store, reporting how the entry's value relates to what was
  * already stored for the same `(id, vary)` variant (see
  * {@link StoreEntryRelationship}) -- or `undefined` when the store didn't
- * report a relationship for the entry.
+ * report a relationship for the entry. An entry with no retention time (for
+ * example, `storeFor: 0`; see `Cache.store`) is not passed to the store, so it
+ * fires nothing.
  *
  * Attribution comes from classifying the entry's own id -- which is what
  * makes supplemental writes and direct `Cache.store()` calls correctly

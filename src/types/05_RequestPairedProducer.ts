@@ -39,7 +39,10 @@ export type RequestPairedProducer<
   Params extends AnyParams = AnyParams,
 > = <Id extends Spec["id"]>(
   req: ReadonlyConsumerRequest<Params, Id>,
-) => Promise<RequestPairedProducerResult<Spec, Validators, Params, Id>>;
+) => Promise<
+  | RequestPairedProducerResult<Spec, Validators, Params, Id>
+  | FailedPrimaryProducerResult<Spec, Validators, Params>
+>;
 
 /**
  * A producer result that will be processed along with a corresponding request.
@@ -82,5 +85,51 @@ export type RequestPairedProducerResult<
         Validators,
         Params
       >[];
+      /**
+       * Always `undefined` on a successful result. It lets a producer build
+       * successful and failed answers with the same keys in the same order
+       * (see {@link FailedPrimaryProducerResult}).
+       */
+      error?: undefined;
     }
   : never;
+
+/**
+ * A producer's answer when the requested (primary) resource failed, but some
+ * supplemental resources loaded. A producer returns it instead of throwing so
+ * that the supplementals are not lost with the primary.
+ *
+ * Every wrapper handles it in two steps:
+ *
+ * 1. It stores `supplementalResources`, each with its own directives, exactly
+ *    as it stores the supplementals of a successful result.
+ * 2. It handles the primary exactly as if the producer had thrown `error`
+ *    (or, for a bulk producer, as if the request's slot held `error`). The
+ *    caller gets a stored entry that is usable if error, or else `error`. The
+ *    `fetch` diagnostics message reports `served-stale-after-error` or
+ *    `producer-error`, and the `produce` message counts the request as failed.
+ *
+ * Use it when the producer read the supplementals from the origin but the
+ * primary is not a valid answer. For example: a day's visit list whose read
+ * failed for some visits is not a valid list, but each visit that loaded is a
+ * complete answer for its own id. To return a value that the caller should
+ * use but that the cache must not store, return a normal result with
+ * `storeFor: 0` instead.
+ *
+ * The wrappers tell it apart from a successful result by its `error` value:
+ * it must be an `Error`. A successful result's `error` is missing or
+ * `undefined`. Its `content` is
+ * missing or `undefined`. So a producer can build both kinds of answer with
+ * `content` and `error` keys in the same order, which gives them the same
+ * V8 hidden class.
+ */
+export type FailedPrimaryProducerResult<
+  Spec extends CacheSpec,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error = Error,
+> = {
+  error: ErrorType;
+  content?: undefined;
+  supplementalResources: ProducerResultResource<Spec, Validators, Params>[];
+};

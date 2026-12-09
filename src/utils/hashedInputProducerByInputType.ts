@@ -67,32 +67,57 @@ type BuiltBranchResult<
   Validators extends AnyValidators,
   Params extends AnyParams,
   IdKeyedSpec extends CacheSpec,
-> = Omit<
-  RequestPairedProducerResult<
-    CacheSpec<string, V[Name]["output"]>,
-    Validators,
-    Params
-  >,
-  "id" | "supplementalResources"
-> & {
-  supplementalResources?: (
-    | {
-        [S in keyof V & string]: Omit<
-          ProducerResultResource<
-            CacheSpec<string, V[S]["output"]>,
-            Validators,
-            Params
-          >,
-          "id"
-        > & { input: V[S]["input"]; id?: never };
-      }[keyof V & string]
-    | (IdKeyedSpec extends unknown
-        ? ProducerResultResource<IdKeyedSpec, Validators, Params> & {
-            input?: never;
-          }
-        : never)
-  )[];
-};
+  ErrorType extends Error = Error,
+> =
+  | (Omit<
+      RequestPairedProducerResult<
+        CacheSpec<string, V[Name]["output"]>,
+        Validators,
+        Params
+      >,
+      "id" | "supplementalResources"
+    > & {
+      supplementalResources?: BuiltBranchSupplemental<
+        V,
+        Validators,
+        Params,
+        IdKeyedSpec
+      >[];
+    })
+  // The hashed-input form of a `FailedPrimaryProducerResult`.
+  | {
+      error: ErrorType;
+      content?: undefined;
+      supplementalResources: BuiltBranchSupplemental<
+        V,
+        Validators,
+        Params,
+        IdKeyedSpec
+      >[];
+    };
+
+/** One supplemental resource of a {@link BuiltBranchResult}. */
+type BuiltBranchSupplemental<
+  V extends AnyHashedInputVariants,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  IdKeyedSpec extends CacheSpec,
+> =
+  | {
+      [S in keyof V & string]: Omit<
+        ProducerResultResource<
+          CacheSpec<string, V[S]["output"]>,
+          Validators,
+          Params
+        >,
+        "id"
+      > & { input: V[S]["input"]; id?: never };
+    }[keyof V & string]
+  | (IdKeyedSpec extends unknown
+      ? ProducerResultResource<IdKeyedSpec, Validators, Params> & {
+          input?: never;
+        }
+      : never);
 
 /**
  * The type-level record a {@link HashedInputProducer} carries so that
@@ -404,7 +429,14 @@ export type BulkHashedInputProducerBuilder<
         inputs: readonly ReadonlyDeep<Input>[],
       ) => Promise<
         readonly (
-          | BuiltBranchResult<V, Name, Validators, Params, IdKeyedSpec>
+          | BuiltBranchResult<
+              V,
+              Name,
+              Validators,
+              Params,
+              IdKeyedSpec,
+              ErrorType
+            >
           | ErrorType
         )[]
       >;

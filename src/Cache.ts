@@ -694,8 +694,21 @@ export default class Cache<
    * producer minting a malformed id can't write a permanently unreadable
    * row).
    *
-   * Emits one `store-entry` diagnostics message PER entry (see
-   * `CACHE_STORE_ENTRY_CHANNEL_NAME`).
+   * An entry whose retention time (`calculateStoreFor`) is 0 is not passed to
+   * the backing store. Such an entry can never be served. There are two cases:
+   * - its `initialAge` has reached the producer's `storeFor` (for example,
+   *   `storeFor: 0`). This check does not count the time since `date`;
+   * - its producer set `maxStale`, it has no validators, and its age is past
+   *   `freshUntilAge + maxStale.ifError`. The cache limits every consumer's
+   *   `maxStale` to the producer's, so no request can accept the entry.
+   * A stale entry that some `maxStale` request could still accept has a
+   * retention time above 0, and the store gets it as before. Passing a
+   * never-servable entry on would let a store that keeps one entry per
+   * `(id, vary)` slot replace a usable stored entry with it. Its result slot
+   * is `{}`, like a duplicate that a store drops.
+   *
+   * Emits one `store-entry` diagnostics message PER entry passed to the
+   * backing store (see `CACHE_STORE_ENTRY_CHANNEL_NAME`).
    */
   public async store(
     data: readonly ProducerResultResource<SpecOf<RT>, Validators, Params>[],
@@ -738,25 +751,38 @@ export default class Cache<
       entriesWithTimes,
     );
 
-    entriesWithTimes.forEach(({ entry, maxStoreForSeconds }) => {
+    // The indexes, into `data`, of the entries the backing store receives.
+    const retainedIndexes = entriesWithTimes.flatMap(
+      ({ maxStoreForSeconds }, i) => (maxStoreForSeconds > 0 ? [i] : []),
+    );
+    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+    const retained = retainedIndexes.map((i) => entriesWithTimes[i]!);
+
+    retained.forEach(({ entry, maxStoreForSeconds }) => {
       this.emitter.emit("store", entry, maxStoreForSeconds);
     });
 
-    const results = await this.#dataStore.store(
-      entriesWithTimes as unknown as readonly StoreEntryInput<
-        StoreSupportedTypes,
-        Validators,
-        Params
-      >[],
-    );
+    const retainedResults =
+      retained.length === 0
+        ? []
+        : await this.#dataStore.store(
+            retained as unknown as readonly StoreEntryInput<
+              StoreSupportedTypes,
+              Validators,
+              Params
+            >[],
+          );
 
-    // The results array is parallel to the input entries (see Store.store).
-    // One message PER ENTRY -- primary plus every supplemental -- so this is
-    // the package's other O(entries) diagnostics payload, and `publish` would
-    // discard each message without preventing its construction. Hence the
-    // subscriber test around the whole loop rather than inside it.
+    // The store's results array is parallel to `retained` (see Store.store).
+    // One message PER RETAINED ENTRY -- primary plus every supplemental -- so
+    // this is the package's other O(entries) diagnostics payload, and
+    // `publish` would discard each message without preventing its
+    // construction. Hence the subscriber test around the whole loop rather
+    // than inside it.
     if (cacheStoreEntryChannel.hasSubscribers) {
-      results.forEach(({ relationshipToExistingStoredData }, i) => {
+      retainedResults.forEach(({ relationshipToExistingStoredData }, j) => {
+        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+        const i = retainedIndexes[j]!;
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         const { entry } = entriesWithTimes[i]!;
         publishCacheStoreEntry({
@@ -771,7 +797,11 @@ export default class Cache<
       });
     }
 
-    return results;
+    // The returned array is parallel to `data`. A skipped entry gets `{}`.
+    const resultByIndex = new Map(
+      retainedResults.map((result, j) => [retainedIndexes[j], result]),
+    );
+    return data.map((_, i) => resultByIndex.get(i) ?? {});
   }
 
   /**

@@ -7,6 +7,7 @@ import type {
   ReadonlyConsumerRequest,
   NormalizedVary,
   ProducerResultResource,
+  FailedPrimaryProducerResult,
   RequestPairedProducerResult,
   Vary,
   PartialReadonlyConsumerRequest,
@@ -25,6 +26,32 @@ export function completeRequest<Params extends AnyParams, Id extends string>(
     directives = {} satisfies ConsumerDirectives as ReadonlyDeep<ConsumerDirectives>,
   } = req;
   return { id, params, directives };
+}
+
+/**
+ * Whether a producer's answer is a `FailedPrimaryProducerResult`: the primary
+ * failed, and only the supplementals are usable. Only an `Error` in the
+ * `error` key makes an answer a failed primary. A successful result's `error`
+ * is missing or `undefined` (see `FailedPrimaryProducerResult`), and any other
+ * value, such as `null` from an untyped producer, is ignored. An `Error` in a
+ * bulk result slot is never one, even when it has an `error` property.
+ */
+export function isFailedPrimaryProducerResult<
+  Spec extends CacheSpec,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error,
+  Success extends object,
+>(
+  result:
+    | Success
+    | FailedPrimaryProducerResult<Spec, Validators, Params, ErrorType>,
+): result is FailedPrimaryProducerResult<Spec, Validators, Params, ErrorType> {
+  return (
+    !(result instanceof Error) &&
+    "error" in result &&
+    result.error instanceof Error
+  );
 }
 
 /**
@@ -59,7 +86,9 @@ export function requestPairedProducerResultToResources<
   result: RequestPairedProducerResult<Spec, Validators, Params, Id>,
   reqId: Id,
 ): ProducerResultResource<Spec, Validators, Params>[] {
-  const { supplementalResources, ...rest } = result;
+  // `error` is always undefined on a successful result; it is not a resource
+  // field.
+  const { supplementalResources, error: _error, ...rest } = result;
   return [
     {
       ...rest,
@@ -96,7 +125,11 @@ export function primaryNormalizedResultResourceFromRequestPairedProducerResult<
   result: RequestPairedProducerResult<Spec, Validators, Params, Id>,
   reqId: Id,
 ) {
-  const { supplementalResources: _, ...primaryResource } = result;
+  const {
+    supplementalResources: _,
+    error: _error,
+    ...primaryResource
+  } = result;
 
   return normalizeProducerResultResource<
     SpecForId<Spec, Id>,
