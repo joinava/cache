@@ -18,7 +18,7 @@ Stores never see resource-type names or classification (below); those are entire
 
 ### The resource-type registry
 
-Every `Cache` is built over a **resource-type registry** ([`ResourceTypes`](./src/types/00_ResourceTypes.ts)): a record naming each *kind* of resource the cache can hold, pairing a runtime classifier for that kind's id sub-space (`matches`) with its content type (a type-level phantom). `Cache` takes a single options bag; `store`, `name` and `resourceTypes` are all required:
+Every `Cache` is built over a **resource-type registry** ([`ResourceTypes`](./src/types/00_ResourceTypes.ts)): a record naming each _kind_ of resource the cache can hold, pairing a runtime classifier for that kind's id sub-space (`matches`) with its content type (a type-level phantom). `Cache` takes a single options bag; `store`, `name` and `resourceTypes` are all required:
 
 ```ts
 const storiesResourceTypes = {
@@ -33,17 +33,20 @@ const cache = new Cache({
 });
 ```
 
-The registry's `matches` guards must **partition the id space**: for every id the cache will ever see (requests, primary results, supplemental results, deletes), exactly one entry must match. `cache.classify(id)` evaluates *every* guard: zero matches throws `UnclassifiableIdError`, two or more throws `AmbiguousResourceTypeError` — fail loud over first-match-wins, so a registry overlap is caught the first time it occurs. Classification runs on every `get`/`getMany` request id, every stored entry id (primary *and* supplemental, all validated before anything persists — a producer minting a malformed id can't write a permanently unreadable row), and every `delete` id. Guards should be cheap (prefix checks preferred); ids must carry their type in-band: **an id must be classifiable by inspection**.
+The registry's `matches` guards must **partition the id space**: for every id the cache will ever see (requests, primary results, supplemental results, deletes), exactly one entry must match. `cache.classify(id)` evaluates _every_ guard: zero matches throws `UnclassifiableIdError`, two or more throws `AmbiguousResourceTypeError` — fail loud over first-match-wins, so a registry overlap is caught the first time it occurs. Classification runs on every `get`/`getMany` request id, every stored entry id (primary _and_ supplemental, all validated before anything persists — a producer minting a malformed id can't write a permanently unreadable row), and every `delete` id. Guards should be cheap (prefix checks preferred); ids must carry their type in-band: **an id must be classifiable by inspection**.
 
 A cache with exactly **one** resource type doesn't have to name it — `singleTypeCacheOptions` builds the whole options bag, naming the type after the cache (override with `resourceTypeName`):
 
 ```ts
 const cache = new Cache(
-  singleTypeCacheOptions<TicketSchema>()({ store, name: "zendesk_ticket_schemas" }),
+  singleTypeCacheOptions<TicketSchema>()({
+    store,
+    name: "zendesk_ticket_schemas",
+  }),
 );
 ```
 
-By default its sole type accepts every id, so classification never fails and the id space is `string`. Spread the result to set anything else `CacheOptions` accepts. The one thing it gives up is precision of the resource-type *name*: `classify()` returns `string` rather than a literal, which is the point of not having to pick one.
+By default its sole type accepts every id, so classification never fails and the id space is `string`. Spread the result to set anything else `CacheOptions` accepts. The one thing it gives up is precision of the resource-type _name_: `classify()` returns `string` rather than a literal, which is the point of not having to pick one.
 
 To narrow the id space below `string` — template-literal or branded ids flowing through to every request, producer, and entry type — pass a **real guard** as `validateId`:
 
@@ -57,7 +60,7 @@ const cache = new Cache(
 );
 ```
 
-`validateId` is *required* as soon as the id space is narrower than `string`, so a narrowed id type always has a runtime check behind it — naming a narrow `Id` by explicit type argument without supplying the guard is a compile error. The store needs no type argument to earn the narrowing: `Id` comes from the guard alone, and the store is only checked for coverage (see below).
+`validateId` is _required_ as soon as the id space is narrower than `string`, so a narrowed id type always has a runtime check behind it — naming a narrow `Id` by explicit type argument without supplying the guard is a compile error. The store needs no type argument to earn the narrowing: `Id` comes from the guard alone, and the store is only checked for coverage (see below).
 
 Writing the one-entry registry out by hand stays equivalent, and is the better choice when you also want the literal resource-type name:
 
@@ -81,10 +84,14 @@ So the cache doesn't require a match: it captures the store's own spec and only 
 
 ```ts
 const store = new MemoryStore<SpecOf<typeof everyResourceTypeWeHave>>();
-const cache = new Cache({ store, name: "stories", resourceTypes: storiesResourceTypes });
+const cache = new Cache({
+  store,
+  name: "stories",
+  resourceTypes: storiesResourceTypes,
+});
 ```
 
-A store that does *not* cover the registry is still rejected, so this convenience can't silently accept a store that would fail at runtime on an id it doesn't handle. The same rule applies to `singleTypeCacheOptions`, so one general-purpose store can back several single-type caches:
+A store that does _not_ cover the registry is still rejected, so this convenience can't silently accept a store that would fail at runtime on an id it doesn't handle. The same rule applies to `singleTypeCacheOptions`, so one general-purpose store can back several single-type caches:
 
 ```ts
 const store = new MemoryStore<SpecOf<typeof everyResourceTypeWeHave>>();
@@ -110,13 +117,21 @@ type StoriesCacheSpec = SpecOf<typeof storiesResourceTypes>;
 // Per-id content narrowing on read:
 const storyRes = await cache.get({ id: "story:1", params: {}, directives: {} });
 //    storyRes.usable?.content has type `Story | undefined`
-const collRes = await cache.get({ id: "collection:top", params: {}, directives: {} });
+const collRes = await cache.get({
+  id: "collection:top",
+  params: {},
+  directives: {},
+});
 //    collRes.usable?.content has type `Story[] | undefined`
 
 // The (id, content) pair is also enforced on write:
 await cache.store([
-  { id: "story:1", content: aStory, directives: { freshUntilAge: 60 } },           // ok
-  { id: "collection:top", content: [story1, story2], directives: { freshUntilAge: 60 } }, // ok
+  { id: "story:1", content: aStory, directives: { freshUntilAge: 60 } }, // ok
+  {
+    id: "collection:top",
+    content: [story1, story2],
+    directives: { freshUntilAge: 60 },
+  }, // ok
   // @ts-expect-error -- can't store a Story[] under a story:* id
   { id: "story:bad", content: [story1], directives: { freshUntilAge: 60 } },
 ]);
@@ -192,7 +207,7 @@ create index concurrently if not exists "<table>_expires_at_idx"
 
 - [`PostgresStore.ts`](./src/stores/PostgresStore/PostgresStore.ts): a store for retaining cached data in Postgres.
 
-The package provides **four** functions for wrapping producers with a cache. They split along two axes — single vs. bulk, and "lookup" vs. "compute". All four take **exactly one producer**, and in every case per-resource-type dispatch is opt-in sugar that builds that one producer from several: `producerByIdType`/`bulkProducerByIdType` route by the request's id, while the compute wrappers' `hashedInputProducerByInputType`/`bulkHashedInputProducerByInputType` route by *input*. None of those four sugar helpers needs a cache:
+The package provides **four** functions for wrapping producers with a cache. They split along two axes — single vs. bulk, and "lookup" vs. "compute". All four take **exactly one producer**, and in every case per-resource-type dispatch is opt-in sugar that builds that one producer from several: `producerByIdType`/`bulkProducerByIdType` route by the request's id, while the compute wrappers' `hashedInputProducerByInputType`/`bulkHashedInputProducerByInputType` route by _input_. None of those four sugar helpers needs a cache:
 
 - [`wrapProducer.ts`](./src/utils/wrapProducer.ts) — **`wrapProducer`**: the package's most important export, arguably. It takes an options bag holding the `Cache` instance, plus a producer (a function that returns data to cache), and returns a function that will use a cached value when a suitable one is available, but otherwise call through to the producer and store its return value for future requests.
 
@@ -206,21 +221,31 @@ The package provides **four** functions for wrapping producers with a cache. The
   // Per-resource-type dispatch (and/or partial coverage) is opt-in sugar.
   // Note it takes the REGISTRY, not the cache -- routing by id type needs
   // nothing else, so this is a value you can build and test on its own:
-  const getStories = wrapProducer({ cache }, producerByIdType(storiesResourceTypes, {
-    story: async (req) => ({ content: await fetchStory(req.id), directives: { freshUntilAge: 60 } }),
-    collection: async (req) => {
-      const collection = await fetchCollection(req.id);
-      return {
-        content: collection,
+  const getStories = wrapProducer(
+    { cache },
+    producerByIdType(storiesResourceTypes, {
+      story: async (req) => ({
+        content: await fetchStory(req.id),
         directives: { freshUntilAge: 60 },
-        // supplementals may target any registry type, covered by this wrapper or not
-        supplementalResources: collection.stories.map((s) => ({ id: `story:${s.id}`, content: s, directives: { freshUntilAge: 60 } })),
-      };
-    },
-  }));
+      }),
+      collection: async (req) => {
+        const collection = await fetchCollection(req.id);
+        return {
+          content: collection,
+          directives: { freshUntilAge: 60 },
+          // supplementals may target any registry type, covered by this wrapper or not
+          supplementalResources: collection.stories.map((s) => ({
+            id: `story:${s.id}`,
+            content: s,
+            directives: { freshUntilAge: 60 },
+          })),
+        };
+      },
+    }),
+  );
   ```
 
-  A **bare function covers the whole registry**, and the compiler makes it prove that: its parameter must accept every registry id. **Partial coverage requires `producerByIdType`** (or `bulkProducerByIdType`), which turns a per-resource-type record into one function carrying its covered set in an optional symbol-keyed property (`coveredTypes`). That set is the wrapper's **coverage**, and it bounds the returned function's request type: requests for uncovered types are compile errors (and, if reached via casts, throw `NoProducerForResourceTypeError` *before any cache read*). A bare producer can't under-cover, so that error is unreachable for it. `producerByIdType` throws at construction on an empty record.
+  A **bare function covers the whole registry**, and the compiler makes it prove that: its parameter must accept every registry id. **Partial coverage requires `producerByIdType`** (or `bulkProducerByIdType`), which turns a per-resource-type record into one function carrying its covered set in an optional symbol-keyed property (`coveredTypes`). That set is the wrapper's **coverage**, and it bounds the returned function's request type: requests for uncovered types are compile errors (and, if reached via casts, throw `NoProducerForResourceTypeError` _before any cache read_). A bare producer can't under-cover, so that error is unreachable for it. `producerByIdType` throws at construction on an empty record.
 
   Reaching for `producerByIdType` also buys per-branch type checking: each key narrows its sub-producer's `req.id` **and** its result to that resource type's content, so TypeScript checks the (id, content) correlation per branch. A single function's result type is the union over its covered ids, so it is free to return one variant's content for every id.
 
@@ -234,7 +259,7 @@ The package provides **four** functions for wrapping producers with a cache. The
 
   Producers must be **side-effect-free reads of their resource type's origin**: invocations may be collapsed (shared with concurrent logical callers) and their results stored, so producer calls are never 1:1 with callers. Consumers that must reach the origin send bypass directives (`maxAge: 0`) — which skip the cache read entirely, guaranteeing producer contact (the result is still stored, and identical bypass requests still collapse). Producers whose response must not be stored return `storeFor: 0`: `Cache.store` never passes such an entry to the backing store, so it cannot replace a usable stored entry for the same variant.
 
-  **A producer result is returned without a check.** When a wrapped call falls through to the producer, `wrapProducer` returns the producer's result. It does not check the result against the caller's directives. So a result that is already stale (for example `initialAge: 1, freshUntilAge: 0`) still goes to the caller, even a caller that sent `maxAge: 0`. `maxAge: 0` forces a producer call; it does not make the wrapper reject the producer's answer. The returned entry carries `initialAge`, `date`, and the producer's `directives`, so a caller can compute the entry's age and decide what to do. The wrapper has no option to throw instead.
+  **A producer result is returned without a check.** When a wrapped call falls through to the producer, `wrapProducer` returns the producer's result. It does not check the result against the caller's directives. So a result that is already stale (for example `freshUntilAge: 0`) still goes to the caller, even a caller that sent `maxAge: 0`. `maxAge: 0` forces a producer call; it does not make the wrapper reject the producer's answer. The returned entry carries `initialAge`, `date`, and the producer's `directives`, so a caller can compute the entry's age and decide what to do. The wrapper has no option to throw instead.
 
   **A failed primary with usable supplementals.** When the requested resource failed but some supplemental resources loaded, a producer returns `{ error, supplementalResources }` (a `FailedPrimaryProducerResult`) instead of throwing. Every wrapper stores the supplementals with their own directives, then handles the primary exactly like a thrown producer error (or, in a bulk result, an `Error` slot): the caller gets a stored entry that is usable if error, or else `error`. Use `storeFor: 0` instead when the caller should get the value and only the cache must not keep it. A rejected call gets no `onStore` hook, so a caller cannot wait for the supplementals' write.
 
@@ -261,8 +286,12 @@ The package provides **four** functions for wrapping producers with a cache. The
   ```ts
   const extract = wrapHashedInputProducer({
     cache,
-    hashInput: (input: Chunk) => `extract:${sha256(canonicalize(input))}` as const,
-    produce: async (input) => ({ content: await runLlm(input), directives: { freshUntilAge: Infinity } }),
+    hashInput: (input: Chunk) =>
+      `extract:${sha256(canonicalize(input))}` as const,
+    produce: async (input) => ({
+      content: await runLlm(input),
+      directives: { freshUntilAge: Infinity },
+    }),
   });
   ```
 
@@ -275,24 +304,30 @@ The package provides **four** functions for wrapping producers with a cache. The
   }>()
     .when((i): i is StoryInput => i.kind === "story", {
       name: "story",
-      hashInput: (input) => `extract:story:${input.id}`,        // input: StoryInput
-      produce: async (input) => ({ content: await extractStory(input), directives }),
+      hashInput: (input) => `extract:story:${input.id}`, // input: StoryInput
+      produce: async (input) => ({
+        content: await extractStory(input),
+        directives,
+      }),
     })
     .when((i): i is CollInput => i.kind === "collection", {
       name: "collection",
       hashInput: (input) => `extract:collection:${input.ids.join(",")}`,
-      produce: async (input) => ({ content: await extractAll(input), directives }),
+      produce: async (input) => ({
+        content: await extractAll(input),
+        directives,
+      }),
     })
     .build();
 
   const extract = wrapHashedInputProducer({ cache, hashedInputProducer });
   ```
 
-  The variant map declares each resource type's input and the content computed from it, so a branch is validated where it is written: `produce` must return that variant's output, `input` is narrowed to that variant's input (no casts), and a second `.when` for an already-covered variant is rejected rather than silently shadowed. `name` selects the variant and the guard is only the runtime dispatcher — which is why two variants may be computed from the *same* input type (a summary and a translation of one story) and why a guard may prove a *subtype* of the declared input.
+  The variant map declares each resource type's input and the content computed from it, so a branch is validated where it is written: `produce` must return that variant's output, `input` is narrowed to that variant's input (no casts), and a second `.when` for an already-covered variant is rejected rather than silently shadowed. `name` selects the variant and the guard is only the runtime dispatcher — which is why two variants may be computed from the _same_ input type (a summary and a translation of one story) and why a guard may prove a _subtype_ of the declared input.
 
-  Wiring a producer to a cache is what brings the registry in: each branch's minted-id type is checked against its resource type's id space, each variant's declared output against that type's content, and every variant name against the registry — reported as named, per-branch problems. `hashInput` must mint ids the branch's own registry guard accepts, and that is *also* checked at runtime by classifying each minted id (naming the branch), which is the backstop for a mint arriving through a cast or an untyped boundary. Each way it can fail gets its own error: the mint matched no resource type (`UnclassifiableIdError`) or several (`AmbiguousResourceTypeError`), or exactly one that isn't the branch's own (`MintedIdResourceTypeMismatchError`, carrying `branch` and `classifiedResourceType` — classification succeeded there, so the mismatch indicts the branch's `hashInput` rather than the registry's guards). For accept-everything registries — a `singleTypeCacheOptions` cache with no `validateId` — the runtime check is vacuous and the compile-time one carries the weight.
+  Wiring a producer to a cache is what brings the registry in: each branch's minted-id type is checked against its resource type's id space, each variant's declared output against that type's content, and every variant name against the registry — reported as named, per-branch problems. `hashInput` must mint ids the branch's own registry guard accepts, and that is _also_ checked at runtime by classifying each minted id (naming the branch), which is the backstop for a mint arriving through a cast or an untyped boundary. Each way it can fail gets its own error: the mint matched no resource type (`UnclassifiableIdError`) or several (`AmbiguousResourceTypeError`), or exactly one that isn't the branch's own (`MintedIdResourceTypeMismatchError`, carrying `branch` and `classifiedResourceType` — classification succeeded there, so the mismatch indicts the branch's `hashInput` rather than the registry's guards). For accept-everything registries — a `singleTypeCacheOptions` cache with no `validateId` — the runtime check is vacuous and the compile-time one carries the weight.
 
-  The wrapper keeps each input around (reference-counted, so it survives request collapsing without leaking) just long enough to hand it to `produce` on a miss, and otherwise behaves like `wrapProducer`/`wrapBulkProducer` — including call-time consumer `directives` (e.g. `compute(input, { directives: { maxAge: 0 } })` forces a recompute). A hashed-input producer may also return `supplementalResources` in two forms: **input-keyed** (`{ input, … }` — routed to a covered branch via the same guard selection as call-time inputs, hashed with that branch's `hashInput`, and mint-checked eagerly, so a later `compute(thatInput)` is a hit; in a hashed-input producer the `input` and `content` must come from the SAME variant) or **id-keyed** (`{ id, … }` — a plain resource for *any* registry type, classified by its own id at store time, exactly like plain producers' supplementals; typing these needs the registry's id space, so a cache-free hashed-input producer must be declared with its `SpecOf` to return them).
+  The wrapper keeps each input around (reference-counted, so it survives request collapsing without leaking) just long enough to hand it to `produce` on a miss, and otherwise behaves like `wrapProducer`/`wrapBulkProducer` — including call-time consumer `directives` (e.g. `compute(input, { directives: { maxAge: 0 } })` forces a recompute). A hashed-input producer may also return `supplementalResources` in two forms: **input-keyed** (`{ input, … }` — routed to a covered branch via the same guard selection as call-time inputs, hashed with that branch's `hashInput`, and mint-checked eagerly, so a later `compute(thatInput)` is a hit; in a hashed-input producer the `input` and `content` must come from the SAME variant) or **id-keyed** (`{ id, … }` — a plain resource for _any_ registry type, classified by its own id at store time, exactly like plain producers' supplementals; typing these needs the registry's id space, so a cache-free hashed-input producer must be declared with its `SpecOf` to return them).
 
   `wrapBulkHashedInputProducer` is the same, with `bulkHashedInputProducerByInputType` for the multi-type form: each branch's `produce` computes a batch of that branch's missed inputs and returns a result (or an `Error`) per input, aligned by index.
 
@@ -300,21 +335,21 @@ The package provides **four** functions for wrapping producers with a cache. The
 
 The package publishes telemetry on five [`diagnostics_channel`](https://nodejs.org/api/diagnostics_channel.html) channels (see [`diagnostics.ts`](./src/diagnostics.ts)). Logical read, fetch, and store-entry messages carry `{ cache, resourceType }` attribution — the cache instance's `name` and the classified resource-type name — so subscribers can build per-cache, per-resource-type metrics with no name threading. (`produce` covers a whole batch, so it carries `cache` at the top level and each element's `resourceType` inside `requests[]`.) Batch-read messages carry only `cache` because one batch can mix resource types. Each channel exports its name constant, its message type, and a typed channel object (`TypedChannel`).
 
-| Channel                       | Cardinality                                                                             | Message highlights                                                                                                                                                                                                                                                        |
-| ----------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `@zingage/cache:read`        | One per cache lookup (`Cache.get`; per request for `getMany`) — including direct callers | `found`: `"usable"` \| `"usable-while-revalidate"` \| `"usable-if-error"` \| `"none"`, evaluated against the request's directives; plus `vary` — identifying the selected entry's variant — on the three entry-selecting results, and omitted on the others. Bypass requests never appear (they skip the read). A read the store *failed* publishes `found: "read-failed"` with the `error` — one message per request in the failed call — and *then* the error propagates, which keeps the channel a total denominator; only an **aborted** read emits nothing. |
-| `@zingage/cache:read-batch` | One actual Store read: automatic or direct | Cache name, Store method, success/failure/cancellation, dispatched and failed request counts, returned entry count, Store duration, and summed caller queue wait. No resource IDs or payloads. |
-| `@zingage/cache:fetch`       | One per call of a wrapped producer (per request element, for bulk), at settlement        | `disposition`: `served-from-cache`, `served-stale-while-revalidating`, `served-stale-after-error`, `served-from-producer`, `producer-error`, or `aborted`; `collapsed` (the settlement rode an in-flight invocation; cache-served settlements report `false` even when they attached a background revalidation as a rider); cache-served dispositions carry `vary` (identifying the served entry's variant) and producer-path dispositions carry `directivesImpliedBypass`.       |
+| Channel                      | Cardinality                                                                              | Message highlights                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| ---------------------------- | ---------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@zingage/cache:read`        | One per cache lookup (`Cache.get`; per request for `getMany`) — including direct callers | `found`: `"usable"` \| `"usable-while-revalidate"` \| `"usable-if-error"` \| `"none"`, evaluated against the request's directives; plus `vary` — identifying the selected entry's variant — on the three entry-selecting results, and omitted on the others. Bypass requests never appear (they skip the read). A read the store _failed_ publishes `found: "read-failed"` with the `error` — one message per request in the failed call — and _then_ the error propagates, which keeps the channel a total denominator; only an **aborted** read emits nothing.                             |
+| `@zingage/cache:read-batch`  | One actual Store read: automatic or direct                                               | Cache name, Store method, success/failure/cancellation, dispatched and failed request counts, returned entry count, Store duration, and summed caller queue wait. No resource IDs or payloads.                                                                                                                                                                                                                                                                                                                                                                                               |
+| `@zingage/cache:fetch`       | One per call of a wrapped producer (per request element, for bulk), at settlement        | `disposition`: `served-from-cache`, `served-stale-while-revalidating`, `served-stale-after-error`, `served-from-producer`, `producer-error`, or `aborted`; `collapsed` (the settlement rode an in-flight invocation; cache-served settlements report `false` even when they attached a background revalidation as a rider); cache-served dispositions carry `vary` (identifying the served entry's variant) and producer-path dispositions carry `directivesImpliedBypass`.                                                                                                                  |
 | `@zingage/cache:produce`     | One per actual producer invocation (foreground misses AND background revalidations)      | `trigger`: `"miss"` \| `"revalidation"` \| `"bypass"` (the invocation's initiating cause; riders never re-label); `requests[]` (`{resourceType, resourceId}`, in the order the producer received them — a bulk batch MAY span resource types, so read each element's own `resourceType`); `collapsedCallerCount`; `outcome`; `failedRequestCount`; `durationMs`. `failedRequestCount` counts Error slots in a resolved bulk result, or every request if the invocation rejects or violates its contract. A valid result array still reports `outcome: "success"` when individual slots fail. |
-| `@zingage/cache:store-entry` | One per entry passed to `Cache.store()` (supplementals attributed to their own type)     | `resourceId`, `vary`, `validators`, `relationshipToExistingStoredData` (`"is-new"` \| `"unchanged"` \| `"changed"` \| `undefined`).                                                                                                                                       |
+| `@zingage/cache:store-entry` | One per entry passed to `Cache.store()` (supplementals attributed to their own type)     | `resourceId`, `vary`, `validators`, `relationshipToExistingStoredData` (`"is-new"` \| `"unchanged"` \| `"changed"` \| `undefined`).                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 
-A cache's unit of storage is the `(id, vary)` **pair**, where `vary` is the normalized paramName→value map that defines a **variant**: a producer that varies on request params writes one entry per variant under one id. So the three channels that can identify a variant all report the same normalized `vary` object — `store-entry` for the entry written, `read`/`fetch` for the entry a lookup *selected* — which is what lets a subscriber attribute serves to the exact stored variant (e.g. how many times one version was served before a newer one replaced it) instead of smearing every variant's serves onto whichever variant stored first. Where no variant was served the key is **omitted**, never published as `{}`, because `{}` identifies a real variant — the only one a non-varying producer ever writes. That covers `found: "none"`/`"read-failed"` on `read`, and `producer-error`/`aborted` on `fetch` — and also `served-from-producer`, which did hand the caller a value: that value came from the origin, not a stored variant, and the variant it lands in is reported on `store-entry` if and when the write succeeds.
+A cache's unit of storage is the `(id, vary)` **pair**, where `vary` is the normalized paramName→value map that defines a **variant**: a producer that varies on request params writes one entry per variant under one id. So the three channels that can identify a variant all report the same normalized `vary` object — `store-entry` for the entry written, `read`/`fetch` for the entry a lookup _selected_ — which is what lets a subscriber attribute serves to the exact stored variant (e.g. how many times one version was served before a newer one replaced it) instead of smearing every variant's serves onto whichever variant stored first. Where no variant was served the key is **omitted**, never published as `{}`, because `{}` identifies a real variant — the only one a non-varying producer ever writes. That covers `found: "none"`/`"read-failed"` on `read`, and `producer-error`/`aborted` on `fetch` — and also `served-from-producer`, which did hand the caller a value: that value came from the origin, not a stored variant, and the variant it lands in is reported on `store-entry` if and when the write succeeds.
 
 Upgrading from 1.6.0, whose single channel reported a `status` string: `hit` → `served-from-cache`, `stale_while_revalidate` → `served-stale-while-revalidating`, and `miss`/`bypass` → `served-from-producer` (now distinguished by `directivesImpliedBypass`). `served-stale-after-error`, `producer-error`, and `aborted` are new dispositions that 1.6.0 could not report at all.
 
 `served-from-cache` and the other cache-served fetch dispositions can select entries from the wrapper’s pending-write overlay. The read channel reports the Store lookup; fetch reports the combined result. A Store miss can therefore lead to a cache-served fetch.
 
-`fetch` and `produce` are the two spans of one story with different subjects and cardinalities: a `fetch` is the consumer-side span (one per logical request); a `produce` is the origin-side span (one per invocation). N collapsed callers ride one invocation, one bulk invocation covers many requests, a stale-while-revalidate refresh settles *after* its triggering fetch already shipped, and an `aborted` fetch settles *before* its invocation does (the collapsed producer call keeps running and stores in the background).
+`fetch` and `produce` are the two spans of one story with different subjects and cardinalities: a `fetch` is the consumer-side span (one per logical request); a `produce` is the origin-side span (one per invocation). N collapsed callers ride one invocation, one bulk invocation covers many requests, a stale-while-revalidate refresh settles _after_ its triggering fetch already shipped, and an `aborted` fetch settles _before_ its invocation does (the collapsed producer call keeps running and stores in the background).
 
 ## Mutation ordering
 

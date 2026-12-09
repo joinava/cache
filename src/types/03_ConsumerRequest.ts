@@ -23,7 +23,7 @@ export type ReadonlyConsumerRequest<
 > = {
   // ReadonlyDeep<Id> == Id for any concrete instantiation of Id extends string,
   // but TS can't always figure that out when Id is generic/unbound, so we don't
-  // apply the `ReadonlyDeep` wrapper to it. 
+  // apply the `ReadonlyDeep` wrapper to it.
   readonly id: Id;
   readonly params: ReadonlyDeep<Partial<Params>>;
   readonly directives: ReadonlyDeep<ConsumerDirectives>;
@@ -31,8 +31,11 @@ export type ReadonlyConsumerRequest<
 
 export type PartialReadonlyConsumerRequest<
   Params extends AnyParams,
-  Id extends string
-> = MakeKeysOptional<ReadonlyConsumerRequest<Params, Id>, "directives" | "params">;
+  Id extends string,
+> = MakeKeysOptional<
+  ReadonlyConsumerRequest<Params, Id>,
+  "directives" | "params"
+>;
 
 /**
  * The consumer's staleness policy. This object allows the consumer to express:
@@ -63,6 +66,9 @@ export type PartialReadonlyConsumerRequest<
  * - `ifError` (required): The maximum staleness (in seconds) of a response the
  *   consumer will accept if the cache is unable to reach the origin to
  *   revalidate. Must be >= `whileRevalidate`.
+ *
+ * As for the producer's `maxStale`, each limit is exclusive: a limit of N admits
+ * staleness below N seconds, so a limit of 0 admits no stale entry.
  *
  * (If it's not the case that withoutRevalidation <= whileRevalidate <= ifError,
  * each number in violation of the inequality will be treated as though its
@@ -146,4 +152,3 @@ export type ConsumerDirectives = {
   maxAge?: number;
   maxStale?: ConsumerMaxStale;
 };
-
