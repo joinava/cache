@@ -203,6 +203,9 @@ export function postgresStoreFixture() {
     >(postgres, {
       schemaName,
       tableName,
+      // Tests count statements, and a background sweep would add some.
+      // PostgresStore.expiry.test.ts covers the sweep.
+      expirySweep: false,
     });
 
     return {

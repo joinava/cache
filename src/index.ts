@@ -22,6 +22,7 @@ export { default as MemoryStore } from "./stores/MemoryStore/MemoryStore.js";
 export { default as PostgresStore } from "./stores/PostgresStore/PostgresStore.js";
 export type {
   PostgresStoreCompatibleSpec,
+  PostgresStoreExpirySweepOptions,
   PostgresStoreSupportedParams,
 } from "./stores/PostgresStore/PostgresStore.js";
 export {
