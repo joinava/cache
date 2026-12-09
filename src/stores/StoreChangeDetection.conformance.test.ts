@@ -112,7 +112,7 @@ describe("Store change-detection conformance", () => {
           store: fixture.postgresStore as unknown as TestStore,
           cleanup: async () => fixture.cleanup(),
         };
-      });
+      }, { entriesExpire: true });
     },
   );
 
@@ -149,9 +149,7 @@ function defineChangeDetectionConformance(
     /**
      * Whether this store expires entries per `maxStoreForSeconds`. Stores that
      * do must not treat an expired (even if still physically present) record
-     * as existing stored data. PostgresStore never expires records -- every
-     * record it holds is returned by `get` -- so the expiry test doesn't apply
-     * to it.
+     * as existing stored data. All current stores expire entries.
      */
     entriesExpire?: boolean;
   },

@@ -461,6 +461,18 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * identical-directive peers -- the collapse key includes directives) and
  * their results are still stored.
  *
+ * ## A producer result is returned without a check
+ *
+ * When the call falls through to the producer, the wrapper returns the
+ * producer's result. It does not check that result against the caller's
+ * directives. So the caller can get a result that is already stale, for
+ * example one with `initialAge: 1` and `freshUntilAge: 0`. This is true even
+ * when the caller sent `maxAge: 0`: that directive forces a producer call, but
+ * it does not make the wrapper reject the producer's answer. The returned
+ * entry carries `initialAge` and `date` (and the producer's `directives`), so
+ * a caller that needs a fresh result can compute the entry's age and decide
+ * what to do. The wrapper has no option to throw instead.
+ *
  * Note that any supplemental resources returned by a producer will be
  * cached but not returned to the caller.
  *

@@ -49,6 +49,23 @@ import {
 const MAX_REQUESTS_PER_GET_MANY_QUERY = 1_000;
 
 /**
+ * The longest `maxStoreForSeconds` that the store records as an expiry time.
+ * A longer value (about 3,000 years or more) gets a null `expires_at`, so the
+ * row never expires. This keeps `now() + interval` far below the Postgres
+ * timestamp limit.
+ */
+const MAX_RECORDED_STORE_FOR_SECONDS = 1e11;
+
+/**
+ * The SQL predicate that is true when a row has expired. A null `expires_at`
+ * never expires. Every statement uses the database clock (`now()`), so all
+ * application servers agree on which rows have expired.
+ */
+function isExpiredSql(expiresAt: RawBuilder<unknown>): RawBuilder<boolean> {
+  return sql<boolean>`(${expiresAt} is not null and ${expiresAt} <= now())`;
+}
+
+/**
  * Type representing the qualified name of the cache table.
  */
 type CacheTableName = Tagged<string, "CacheTableName">;
@@ -86,6 +103,9 @@ type CacheTables<
       JsonOf<TableEntry<Spec, Validators, Params>>,
       JsonOf<TableEntry<Spec, Validators, Params>>
     >;
+    // The time after which reads skip the row and delete it. Null means the
+    // row never expires. See `PostgresStore` for details.
+    expires_at: ColumnType<Date | null, Date | null, Date | null>;
   };
 };
 
@@ -158,6 +178,20 @@ function varyMatchesParamsSql(
  * Reads narrow candidates by resource_id and evaluate vary requirements in
  * Postgres, transferring only matching entry payloads.
  *
+ * Expiry: `store` records each row's expiry time in the `expires_at` column,
+ * computed from the entry's `maxStoreForSeconds` with the database clock.
+ * `get` and `getMany` do not return expired rows. When a read finds expired
+ * rows, it starts a delete for them and returns without waiting for it. A
+ * failed delete is logged and does not fail the read. The store runs no
+ * background sweep, so an expired row that no read finds stays in the table.
+ * Expiry only removes rows; it does not change which entries the cache serves.
+ * Freshness and `maxStale` decide that.
+ *
+ * Tables created before the `expires_at` column existed get the column when
+ * the store initializes. Their old rows have a null `expires_at`, so they never
+ * expire. If you pass `assumeIsInitialized: true`, add the column yourself:
+ * `alter table <table> add column if not exists expires_at timestamptz`.
+ *
  * `getMany` reads up to {@link MAX_REQUESTS_PER_GET_MANY_QUERY} requests in one
  * round trip (see its docs), so
  * a caller with many ids should use it, or a `Cache` with `batchReads`, rather
@@ -178,6 +212,13 @@ export default class PostgresStore<
   private readonly db: Kysely<CacheTables<Spec, Validators, Params>>;
   /** Promise that resolves when the required tables are initialized */
   private ensureInitializedPromise: Promise<void>;
+  /**
+   * Deletes of expired rows that reads started and did not wait for. The set
+   * lets `[Symbol.asyncDispose]` wait for them. The id set stops concurrent
+   * reads of the same resource from starting duplicate deletes.
+   */
+  private readonly pendingExpiredDeletes = new Set<Promise<void>>();
+  private readonly idsWithPendingExpiredDelete = new Set<string>();
 
   private readonly logInfo: Bind2<Logger, "postgres-store", "info">;
   private readonly logTrace: Bind2<Logger, "postgres-store", "trace">;
@@ -234,6 +275,8 @@ export default class PostgresStore<
 
     signal?.throwIfAborted();
 
+    // Expired rows come back with a null entry, so their payload never leaves
+    // the database. We only need to know that they exist, to delete them.
     const result = await this.db
       .selectFrom(this.tableName)
       .where("resource_id", "=", id)
@@ -243,21 +286,27 @@ export default class PostgresStore<
           sql`${jsonStringify(params)}::jsonb`,
         ),
       )
-      .selectAll()
+      .select("resource_id")
+      .select([
+        isExpiredSql(sql.ref("expires_at")).as("expired"),
+        sql<TableEntry<Spec, Validators, Params> | null>`case when ${isExpiredSql(sql.ref("expires_at"))} then null else entry end`.as(
+          "entry",
+        ),
+      ])
       .execute();
 
+    this.deleteExpiredRowsInBackground(result);
     signal?.throwIfAborted();
 
     const entries = result
-      .filter((row) => row.resource_id === id)
-      .map((it) =>
+      .flatMap((row) =>
+        row.resource_id === id && !row.expired && row.entry !== null
+          ? [row.entry as TableEntry<Spec, Validators, Params>]
+          : [],
+      )
+      .map((entry) =>
         this.deserializeEntry(
-          it.entry satisfies TableEntry<
-            Spec,
-            Validators,
-            Params,
-            Spec["id"]
-          > as unknown as TableEntry<Spec, Validators, Params, Id>,
+          entry as unknown as TableEntry<Spec, Validators, Params, Id>,
         ),
       );
 
@@ -301,7 +350,8 @@ export default class PostgresStore<
     type RequestRow = {
       request_index: number;
       resource_id: string;
-      entry: TableEntry<Spec, Validators, Params>;
+      expired: boolean;
+      entry: TableEntry<Spec, Validators, Params> | null;
     };
     const rowBatches: RequestRow[][] = [];
     for (const [batchIndex, requestsChunk] of chunk(
@@ -316,13 +366,16 @@ export default class PostgresStore<
             sql`(${offset + index}::integer, ${id}::text, ${jsonStringify(params)}::jsonb)`,
         ),
       );
-      const batch =
-        await sql<RequestRow>`select r.request_index, t.resource_id, t.entry
+      const expired = isExpiredSql(sql.ref("t.expires_at"));
+      const batch = await sql<RequestRow>`select r.request_index, t.resource_id,
+          ${expired} as expired,
+          case when ${expired} then null else t.entry end as entry
         from ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} as t
         inner join (values ${values}) as r(request_index, resource_id, params)
           on t.resource_id = r.resource_id
         where ${varyMatchesParamsSql(sql.ref("t.vary"), sql.ref("r.params"))}
       `.execute(this.db);
+      this.deleteExpiredRowsInBackground(batch.rows);
       signal?.throwIfAborted();
       rowBatches.push(batch.rows);
     }
@@ -333,7 +386,9 @@ export default class PostgresStore<
     const entriesByRequest = Map.groupBy(
       rows.flatMap((row) => {
         const id = requests[row.request_index]!.id;
-        if (row.resource_id !== id) return [];
+        if (row.resource_id !== id || row.expired || row.entry === null) {
+          return [];
+        }
         const entry = this.deserializeEntry(row.entry);
         return entry.id === id
           ? [{ requestIndex: row.request_index, entry }]
@@ -387,6 +442,7 @@ export default class PostgresStore<
           resource_id: it.entry.id,
           vary: this.serializeVary(it.entry.vary),
           entry: this.serializeEntry(it.entry),
+          expires_at: this.expiresAtSql(it.maxStoreForSeconds),
         };
       }),
       (a, b) =>
@@ -413,6 +469,9 @@ export default class PostgresStore<
               eb("resource_id", "=", row.resource_id),
               eb("vary", "=", sql<Readonly<NormalizedVary<Params>>>`${row.vary}::jsonb`),
             ]))))
+            // An expired row is not live, so the new entry is compared as
+            // "is-new". The upsert below replaces the expired row.
+            .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
             .select((eb) => [
               "resource_id",
               "vary",
@@ -422,7 +481,10 @@ export default class PostgresStore<
         .with("upsert", (db) =>
           db.insertInto(this.tableName).values(batch)
             .onConflict((oc) => oc.columns(["resource_id", "vary"])
-              .doUpdateSet((eb) => ({ entry: eb.ref("excluded.entry") }))),
+              .doUpdateSet((eb) => ({
+                entry: eb.ref("excluded.entry"),
+                expires_at: eb.ref("excluded.expires_at"),
+              }))),
         )
         .selectFrom("old").selectAll("old");
     const batchSize = 1_000;
@@ -488,6 +550,65 @@ export default class PostgresStore<
   }
 
   /**
+   * The SQL value for a new row's `expires_at`. Null when the row never
+   * expires. The time comes from the database clock, like the reads' check.
+   */
+  private expiresAtSql(maxStoreForSeconds: number): RawBuilder<Date | null> {
+    if (
+      Number.isNaN(maxStoreForSeconds) ||
+      maxStoreForSeconds > MAX_RECORDED_STORE_FOR_SECONDS
+    ) {
+      return sql<null>`null::timestamptz`;
+    }
+    return sql<Date>`now() + make_interval(secs => ${maxStoreForSeconds}::double precision)`;
+  }
+
+  /**
+   * Deletes the expired rows that a read found, without making the read wait.
+   * The delete checks expiry again, so it never removes a row that a
+   * concurrent `store` has just replaced with a live one. It deletes every
+   * expired row of the resource, including variants the read did not match.
+   * A failure is logged, not thrown.
+   */
+  private deleteExpiredRowsInBackground(
+    rows: readonly { resource_id: string; expired: boolean }[],
+  ): void {
+    const ids = [
+      ...new Set(
+        rows.flatMap((row) =>
+          row.expired && !this.idsWithPendingExpiredDelete.has(row.resource_id)
+            ? [row.resource_id]
+            : [],
+        ),
+      ),
+    ];
+    if (ids.length === 0) return;
+
+    for (const id of ids) this.idsWithPendingExpiredDelete.add(id);
+    const pending: Promise<void> = this.db
+      .deleteFrom(this.tableName)
+      .where("resource_id", "in", ids)
+      .where(isExpiredSql(sql.ref("expires_at")))
+      .execute()
+      .then(
+        (result) => {
+          this.logTrace("deleted expired entries", {
+            ids,
+            count: result.reduce((n, r) => n + Number(r.numDeletedRows), 0),
+          });
+        },
+        (error: unknown) => {
+          this.logError("failed to delete expired entries", { ids, error });
+        },
+      )
+      .finally(() => {
+        for (const id of ids) this.idsWithPendingExpiredDelete.delete(id);
+        this.pendingExpiredDeletes.delete(pending);
+      });
+    this.pendingExpiredDeletes.add(pending);
+  }
+
+  /**
    * How an incoming entry's validators relate to the slot's pre-call validators.
    * Empty incoming validators are omitted; a slot absent from the map is is-new.
    */
@@ -534,10 +655,13 @@ export default class PostgresStore<
   }
 
   async [Symbol.asyncDispose]() {
-    // we don't need to do anything here, the caller should handle closing db connection
+    // The caller owns the pool and closes it. We only wait for deletes of
+    // expired rows that reads started, so they don't run on a closed pool.
+    // These deletes never reject; failures are already logged.
     this.logInfo(
-      "[Symbol.asyncDispose] called, but no action needed for postgres store",
+      "[Symbol.asyncDispose] called; waiting for pending expired-row deletes",
     );
+    await Promise.all(this.pendingExpiredDeletes);
   }
 
   private getTableNameData(schemaName: string, tableName: string) {
@@ -579,11 +703,27 @@ export default class PostgresStore<
           .addColumn("resource_id", "text", (col) => col.notNull())
           .addColumn("vary", "jsonb", (col) => col.notNull())
           .addColumn("entry", "jsonb", (col) => col.notNull())
+          .addColumn("expires_at", "timestamptz")
           .addPrimaryKeyConstraint(`${this.tableNameData.tableName}_pkey`, [
             "resource_id",
             "vary",
           ])
           .execute();
+
+        // Tables created by older versions lack `expires_at`. Check first, so
+        // that startup takes the ALTER TABLE lock only when the column is
+        // missing. Old rows get null, so they never expire.
+        const { rows: expiresAtColumn } = await sql`
+          select 1 from information_schema.columns
+          where table_schema = ${this.tableNameData.schemaName}
+            and table_name = ${this.tableNameData.tableName}
+            and column_name = 'expires_at'
+        `.execute(tx);
+        if (expiresAtColumn.length === 0) {
+          // `if not exists` covers two processes that start at the same time.
+          await sql`alter table ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)}
+            add column if not exists expires_at timestamptz`.execute(tx);
+        }
 
         // I was wondering whether to use the default jsonb_ops index or jsonb_path_ops index.
         // The second one should be faster for containment queries, but the documentation says:

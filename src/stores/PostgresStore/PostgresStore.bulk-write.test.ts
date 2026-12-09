@@ -145,7 +145,9 @@ describe(
           );
           assert.equal(inserts.length, 23);
           assert.ok(
-            inserts.every((statement) => statement.parameters.length <= 5_000),
+            // 1,000 rows of 6 parameters each: 2 in the "old" CTE and 4 in
+            // the insert.
+            inserts.every((statement) => statement.parameters.length <= 6_000),
           );
           const metadata = observed.statements.filter(
             (statement) =>
@@ -339,12 +341,14 @@ describe(
             (statement) =>
               /^with "old"/i.test(statement.sql) &&
               statement.parameters.length > 0 &&
-              JSON.parse(String(statement.parameters[statement.parameters.length * 2 / 5 + 2])).content.value === 2,
+              // Per row: 2 parameters in the "old" CTE, then 4 in the insert
+              // (resource_id, vary, entry, maxStoreForSeconds).
+              JSON.parse(String(statement.parameters[statement.parameters.length / 3 + 2])).content.value === 2,
           );
           assert.deepEqual(
             newWrites.flatMap((statement) =>
-              statement.parameters.slice(statement.parameters.length * 2 / 5).filter(
-                (_parameter, index) => index % 3 === 0,
+              statement.parameters.slice(statement.parameters.length / 3).filter(
+                (_parameter, index) => index % 4 === 0,
               ),
             ),
             sortedKeys,

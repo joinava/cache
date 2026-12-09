@@ -157,6 +157,22 @@ Batching only saves round trips when the store's `getMany` reads all of its requ
 
 SQL text bindings replace lone UTF-16 surrogates in IDs with U+FFFD. Both SQL stores compare returned IDs exactly with the original request, so ill-formed IDs produce misses rather than hits for a different ID. SQLite also checks the ID preserved in entry JSON: an ill-formed stored ID cannot be served under its well-formed replacement. Such writes can collide at the SQL key and evict another entry. MemoryStore preserves IDs exactly. SQLite preserves string vary keys and values through JSON and compares them exactly; Postgres rejects ill-formed strings in persisted JSONB and in both single and bulk JSONB params. An unused request param does not prevent an otherwise valid match.
 
+### Expiry in `PostgresStore`
+
+`PostgresStore` honors each entry's storage limit (`maxStoreForSeconds`, which the cache computes from `storeFor` and the entry's other directives). `store` records the row's expiry time in a nullable `expires_at` column. Null means the row never expires. The store computes and checks expiry with the database clock, so all application servers agree.
+
+- `get` and `getMany` do not return expired rows. Expired rows' payloads do not leave the database.
+- When a read finds expired rows, it starts a delete for them and does not wait for it. A failed delete is logged at `error` level and does not fail the read.
+- The store runs no background sweep. An expired row that no read finds stays in the table until a later read or `store` replaces it.
+- Change detection treats an expired row as absent, so the next `store` into its slot reports `is-new`.
+- Expiry only removes rows. Freshness and `maxStale` decide which entries the cache serves.
+
+The store adds `expires_at` to an existing table when it initializes. Old rows get null, so they never expire; a new `store` of the same slot sets its expiry. If you pass `assumeIsInitialized: true`, add the column yourself before you deploy:
+
+```sql
+alter table <schema>.<table> add column if not exists expires_at timestamptz;
+```
+
 ## Key Files
 
 - [`Cache.ts`](./src/Cache.ts): this defines the basic cache class. Note that the class's job is just to return whether/which previously-stored responses are usable to satisfy an incoming request. It does not handle things like making requests to the producer for new responses when no cached response is usable.
@@ -206,6 +222,8 @@ The package provides **four** functions for wrapping producers with a cache. The
   A type with no producer in any wrapper is legal and normal: its entries are written as other producers' supplemental resources (or direct `store()` calls) and read via `Cache.get` — the serve-if-present contract. Partial coverage also makes capability-scoped and split wrappers honest: a second `wrapProducer` call can cover a different subset of the same cache.
 
   Producers must be **side-effect-free reads of their resource type's origin**: invocations may be collapsed (shared with concurrent logical callers) and their results stored, so producer calls are never 1:1 with callers. Consumers that must reach the origin send bypass directives (`maxAge: 0`) — which skip the cache read entirely, guaranteeing producer contact (the result is still stored, and identical bypass requests still collapse). Producers whose response must not be stored return `storeFor: 0`: `Cache.store` never passes such an entry to the backing store, so it cannot replace a usable stored entry for the same variant.
+
+  **A producer result is returned without a check.** When a wrapped call falls through to the producer, `wrapProducer` returns the producer's result. It does not check the result against the caller's directives. So a result that is already stale (for example `initialAge: 1, freshUntilAge: 0`) still goes to the caller, even a caller that sent `maxAge: 0`. `maxAge: 0` forces a producer call; it does not make the wrapper reject the producer's answer. The returned entry carries `initialAge`, `date`, and the producer's `directives`, so a caller can compute the entry's age and decide what to do. The wrapper has no option to throw instead.
 
   **A failed primary with usable supplementals.** When the requested resource failed but some supplemental resources loaded, a producer returns `{ error, supplementalResources }` (a `FailedPrimaryProducerResult`) instead of throwing. Every wrapper stores the supplementals with their own directives, then handles the primary exactly like a thrown producer error (or, in a bulk result, an `Error` slot): the caller gets a stored entry that is usable if error, or else `error`. Use `storeFor: 0` instead when the caller should get the value and only the cache must not keep it. A rejected call gets no `onStore` hook, so a caller cannot wait for the supplementals' write.
 
@@ -293,7 +311,7 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Store shutdown
 
-MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal leaves operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
+MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for deletes of expired rows that reads started, and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
 
 ### Read timing and batching
 

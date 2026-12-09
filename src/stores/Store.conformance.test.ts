@@ -5,6 +5,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   NormalizedParamsArb,
@@ -702,6 +703,46 @@ function defineStoreConformance(createFixture: () => Promise<StoreFixture>) {
       assert.deepEqual((await store.get("other", matchingParams))[0]?.content, {
         value: "other",
       });
+    });
+  });
+
+  it("does not return an entry after its maxStoreForSeconds has passed", async () => {
+    await withStore(createFixture, async (store) => {
+      // 0.125s is exactly representable in binary, so `* 1000` stays an
+      // integer and can't trip SQLite's STRICT INTEGER expires_at column.
+      await store.store([
+        { entry: makeEntry("short", "short"), maxStoreForSeconds: 0.125 },
+        { entry: makeEntry("long", "long"), maxStoreForSeconds: 60 },
+        { entry: makeEntry("forever", "forever"), maxStoreForSeconds: Infinity },
+      ]);
+      // No read before the wait: a slow store setup can use up the 0.125s.
+      await sleep(500);
+
+      assert.deepEqual(await store.get("short", matchingParams), []);
+      const many = await store.getMany(
+        ["short", "long", "forever", "short"].map((id) => ({
+          id,
+          params: matchingParams,
+        })),
+      );
+      assert.deepEqual(
+        many.map((entries) => {
+          assert.ok(!(entries instanceof Error));
+          return entries.map(({ content }) => content.value);
+        }),
+        [[], ["long"], ["forever"], []],
+      );
+
+      // A new store into the expired slot is live again.
+      await store.store([
+        { entry: makeEntry("short", "again"), maxStoreForSeconds: 60 },
+      ]);
+      assert.deepEqual(
+        (await store.get("short", matchingParams)).map(
+          ({ content }) => content.value,
+        ),
+        ["again"],
+      );
     });
   });
 
