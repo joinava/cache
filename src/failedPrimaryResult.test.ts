@@ -305,6 +305,30 @@ describe("FailedPrimaryProducerResult", () => {
     });
   });
 
+  describe("an `error` value that is not an Error", () => {
+    it("wrapBulkProducer treats a slot with `error: null` as a success", async () => {
+      const { cache } = makeHarness("failed-primary-bulk-null-error");
+      // An untyped (JS) producer may set `error: null` on a success. The
+      // types forbid it, so this test builds the answer as an untyped value.
+      const untypedAnswer: unknown = {
+        content: "content-a",
+        error: null,
+        directives: freshFor100,
+      };
+      const produce = wrapBulkProducer({ cache }, async () => [
+        untypedAnswer as { content: string; directives: typeof freshFor100 },
+      ]);
+      try {
+        const [a] = await produce([{ id: "a" }]);
+        expect(a instanceof Error ? undefined : a.content).to.eq("content-a");
+        await waitForStore(cache, "a");
+        expect(await storedContent(cache, "a")).to.eq("content-a");
+      } finally {
+        await cache.close();
+      }
+    });
+  });
+
   describe("hashed-input wrappers", () => {
     type Input = { text: string };
     const hashInput = (input: Input) => `computed:${input.text}`;

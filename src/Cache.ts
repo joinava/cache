@@ -696,8 +696,8 @@ export default class Cache<
    *
    * An entry whose retention time (`calculateStoreFor`) is 0 is not passed to
    * the backing store. Such an entry can never be served. There are two cases:
-   * - its age has reached the producer's `storeFor` (for example,
-   *   `storeFor: 0`);
+   * - its `initialAge` has reached the producer's `storeFor` (for example,
+   *   `storeFor: 0`). This check does not count the time since `date`;
    * - its producer set `maxStale`, it has no validators, and its age is past
    *   `freshUntilAge + maxStale.ifError`. The cache limits every consumer's
    *   `maxStale` to the producer's, so no request can accept the entry.

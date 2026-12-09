@@ -30,10 +30,11 @@ export function completeRequest<Params extends AnyParams, Id extends string>(
 
 /**
  * Whether a producer's answer is a `FailedPrimaryProducerResult`: the primary
- * failed, and only the supplementals are usable. A successful result's
- * `error` is missing or `undefined` (see `FailedPrimaryProducerResult`). An
- * `Error` in a bulk result slot is never one, even when it has an `error`
- * property.
+ * failed, and only the supplementals are usable. Only an `Error` in the
+ * `error` key makes an answer a failed primary. A successful result's `error`
+ * is missing or `undefined` (see `FailedPrimaryProducerResult`), and any other
+ * value, such as `null` from an untyped producer, is ignored. An `Error` in a
+ * bulk result slot is never one, even when it has an `error` property.
  */
 export function isFailedPrimaryProducerResult<
   Spec extends CacheSpec,
@@ -49,7 +50,7 @@ export function isFailedPrimaryProducerResult<
   return (
     !(result instanceof Error) &&
     "error" in result &&
-    result.error !== undefined
+    result.error instanceof Error
   );
 }
 

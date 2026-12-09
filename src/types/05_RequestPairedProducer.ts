@@ -117,7 +117,8 @@ export type RequestPairedProducerResult<
  * `storeFor: 0` instead.
  *
  * The wrappers tell it apart from a successful result by its `error` value:
- * a successful result's `error` is missing or `undefined`. Its `content` is
+ * it must be an `Error`. A successful result's `error` is missing or
+ * `undefined`. Its `content` is
  * missing or `undefined`. So a producer can build both kinds of answer with
  * `content` and `error` keys in the same order, which gives them the same
  * V8 hidden class.
