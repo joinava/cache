@@ -19,9 +19,15 @@ import PostgresStore, {
 
 type StringSpec = CacheSpec<string, string>;
 type Params = PostgresStoreSupportedParams;
+type StoreOptions = Omit<
+  ConstructorParameters<typeof PostgresStore>[1],
+  "schemaName" | "tableName" | "logger"
+>;
 
 const noParams = {} as unknown as NormalizedParams<Params>;
-const formatParams = { format: "json" } as unknown as NormalizedParams<Params>;
+
+/** The throttled sweep is off unless a test turns it on. */
+const noAutoSweep = { expirySweepIntervalSeconds: Infinity };
 
 function makeEntry(
   id: string,
@@ -38,12 +44,14 @@ function makeEntry(
   };
 }
 
-type DeleteHook = () => Promise<void>;
+function isSweepStatement(text: string) {
+  return /^\s*delete\b/i.test(text) && /skip locked/i.test(text);
+}
 
 /**
- * Builds a store on its own pool and schema. `onDelete`, when set, runs before
- * every DELETE statement that reaches Postgres, so a test can delay or fail
- * the background delete of expired rows.
+ * Builds stores on their own pool and schema. `hooks.beforeQuery`, when set,
+ * runs before every statement that reaches Postgres, so a test can count,
+ * delay or fail statements. `queries` records every statement's text.
  */
 function expiryFixture() {
   const pool = new pg.Pool({
@@ -53,7 +61,8 @@ function expiryFixture() {
     user: process.env["DATABASE_USER"]!,
     password: process.env["DATABASE_PASSWORD"]!,
   });
-  const hooks: { onDelete?: DeleteHook } = {};
+  const hooks: { beforeQuery?: (text: string) => Promise<void> | void } = {};
+  const queries: string[] = [];
   pool.on("connect", (client) => {
     const query = client.query.bind(client) as (
       ...args: unknown[]
@@ -64,9 +73,8 @@ function expiryFixture() {
         typeof config === "string"
           ? config
           : String((config as { text?: unknown }).text);
-      if (hooks.onDelete && /^\s*delete\b/i.test(text)) {
-        await hooks.onDelete();
-      }
+      queries.push(text);
+      await hooks.beforeQuery?.(text);
       return query(...args);
     }) as unknown as typeof client.query;
   });
@@ -78,30 +86,47 @@ function expiryFixture() {
   const schemaName = `cache_test_${Math.random()}`.replace(/\./g, "_");
   const tableName = `cache-test-${Math.random()}`.replace(/\./g, "_");
   const qualified = `"${schemaName}"."${tableName}"`;
-  const createStore = () =>
-    new PostgresStore<StringSpec, AnyValidators, Params>(pool, {
+  const stores: PostgresStore<StringSpec, AnyValidators, Params>[] = [];
+  const createStore = (opts: StoreOptions = noAutoSweep) => {
+    const store = new PostgresStore<StringSpec, AnyValidators, Params>(pool, {
       schemaName,
       tableName,
       logger,
+      ...opts,
     });
+    stores.push(store);
+    return store;
+  };
 
   return {
     pool,
     hooks,
+    queries,
     logs,
     schemaName,
     tableName,
     qualified,
     createStore,
-    async rowCount(id: string) {
+    sweepCount: () => queries.filter(isSweepStatement).length,
+    async rowCount(id?: string) {
       const { rows } = await pool.query<{ count: string }>(
-        `select count(*) from ${qualified} where resource_id = $1`,
-        [id],
+        id === undefined
+          ? `select count(*) from ${qualified}`
+          : `select count(*) from ${qualified} where resource_id = $1`,
+        id === undefined ? [] : [id],
       );
       return Number(rows[0]!.count);
     },
+    async expiresAtIndexIsValid() {
+      const { rows } = await pool.query<{ indisvalid: boolean }>(
+        `select indisvalid from pg_index where indexrelid = to_regclass($1)`,
+        [`"${schemaName}"."${tableName}_expires_at_idx"`],
+      );
+      return rows[0]?.indisvalid;
+    },
     async cleanup() {
-      delete hooks.onDelete;
+      delete hooks.beforeQuery;
+      await Promise.all(stores.map((store) => store[Symbol.asyncDispose]()));
       await pool.query(`drop schema if exists "${schemaName}" cascade`);
       await pool.end();
     },
@@ -114,7 +139,27 @@ describe(
     ? { timeout: 60_000 }
     : { skip: "Postgres environment variables are not configured" },
   () => {
-    it("deletes expired rows after a get, and the get does not wait for the delete", async () => {
+    it("skips expired rows that no sweep has deleted yet", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore();
+        await store.store([
+          { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
+        ]);
+        await sleep(500);
+
+        assert.deepEqual(await store.get("a", noParams), []);
+        assert.deepEqual(await store.getMany([{ id: "a", params: noParams }]), [
+          [],
+        ]);
+        assert.equal(await fixture.rowCount("a"), 1);
+        assert.equal(fixture.sweepCount(), 0);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("sweeps expired rows that are never read, and keeps live rows", async () => {
       const fixture = expiryFixture();
       try {
         const store = fixture.createStore();
@@ -124,93 +169,199 @@ describe(
             entry: makeEntry("a", { format: "json" }),
             maxStoreForSeconds: 0.125,
           },
+          { entry: makeEntry("b"), maxStoreForSeconds: 0.125 },
+          { entry: makeEntry("live"), maxStoreForSeconds: 60 },
+          { entry: makeEntry("forever"), maxStoreForSeconds: Infinity },
+        ]);
+        await sleep(500);
+
+        assert.equal(await store.sweepExpiredEntries(), 3);
+        assert.equal(await fixture.rowCount(), 2);
+        assert.equal(await fixture.rowCount("live"), 1);
+        assert.equal(await fixture.rowCount("forever"), 1);
+        assert.equal(await store.sweepExpiredEntries(), 0);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("runs full batches back to back, up to the batch cap", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore({
+          ...noAutoSweep,
+          expirySweepBatchSize: 2,
+          expirySweepMaxBatches: 2,
+        });
+        await store.store(
+          ["a", "b", "c", "d", "e"].map((id) => ({
+            entry: makeEntry(id),
+            maxStoreForSeconds: 0.125,
+          })),
+        );
+        await sleep(500);
+
+        const before = fixture.sweepCount();
+        assert.equal(await store.sweepExpiredEntries(), 4);
+        assert.equal(fixture.sweepCount() - before, 2);
+        assert.equal(await store.sweepExpiredEntries(), 1);
+        // The batch held 1 row, less than a full batch, so no second batch.
+        assert.equal(fixture.sweepCount() - before, 3);
+        assert.equal(await fixture.rowCount(), 0);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("lets concurrent sweeps split the work without blocking or failing", async () => {
+      const fixture = expiryFixture();
+      try {
+        const first = fixture.createStore({
+          ...noAutoSweep,
+          expirySweepBatchSize: 100,
+        });
+        // Initialize the table before the second store starts. Concurrent
+        // first-time initialization races on CREATE SCHEMA, which is a
+        // separate issue.
+        await first.get("init", noParams);
+        const second = fixture.createStore({
+          ...noAutoSweep,
+          expirySweepBatchSize: 100,
+        });
+        await first.store(
+          Array.from({ length: 1_500 }, (_, index) => ({
+            entry: makeEntry(`id:${index}`),
+            maxStoreForSeconds: 0.125,
+          })),
+        );
+        await sleep(500);
+
+        // Another transaction locks one expired row. SKIP LOCKED means the
+        // sweeps pass over it instead of waiting for the lock.
+        const locker = await fixture.pool.connect();
+        try {
+          await locker.query("begin");
+          await locker.query(
+            `select 1 from ${fixture.qualified} where resource_id = 'id:0' for update`,
+          );
+
+          const deleted = await Promise.all([
+            first.sweepExpiredEntries(),
+            second.sweepExpiredEntries(),
+          ]);
+          assert.equal(deleted[0] + deleted[1], 1_499);
+          assert.equal(await fixture.rowCount(), 1);
+        } finally {
+          await locker.query("rollback");
+          locker.release();
+        }
+
+        assert.equal(await first.sweepExpiredEntries(), 1);
+        assert.equal(await fixture.rowCount(), 0);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("starts at most one throttled sweep per interval, from get, getMany or store", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        await store.store([
+          { entry: makeEntry("a"), maxStoreForSeconds: 60 },
+        ]);
+        await store.get("a", noParams);
+        await store.getMany([{ id: "a", params: noParams }]);
+        await store.store([
           { entry: makeEntry("b"), maxStoreForSeconds: 60 },
         ]);
-        await sleep(500);
+        await store[Symbol.asyncDispose]();
+        assert.equal(fixture.sweepCount(), 1);
 
-        let releaseDelete!: () => void;
-        const deleteReleased = new Promise<void>((resolve) => {
-          releaseDelete = resolve;
-        });
-        let deleteStarted = false;
-        fixture.hooks.onDelete = async () => {
-          deleteStarted = true;
-          await deleteReleased;
+        // Each instance has its own throttle.
+        const other = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        await other.getMany([]);
+        await other[Symbol.asyncDispose]();
+        assert.equal(fixture.sweepCount(), 2);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("starts the next throttled sweep once the interval has passed", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore({ expirySweepIntervalSeconds: 0.2 });
+        await store.store([
+          { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
+        ]);
+        await store[Symbol.asyncDispose]();
+        assert.equal(fixture.sweepCount(), 1);
+        assert.equal(await fixture.rowCount("a"), 1);
+
+        await sleep(500);
+        await store.get("a", noParams);
+        await store[Symbol.asyncDispose]();
+        assert.equal(fixture.sweepCount(), 2);
+        assert.equal(await fixture.rowCount("a"), 0);
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("does not make the call wait for the throttled sweep", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const release = Promise.withResolvers<void>();
+        let sweepStarted = false;
+        fixture.hooks.beforeQuery = async (text) => {
+          if (isSweepStatement(text)) {
+            sweepStarted = true;
+            await release.promise;
+          }
         };
 
-        // The get matches only the empty-vary row, but the delete removes
-        // every expired row of the resource.
         assert.deepEqual(await store.get("a", noParams), []);
-        // The get has returned. The delete starts later and is held.
-        while (!deleteStarted) await sleep(10);
-        assert.equal(await fixture.rowCount("a"), 2);
+        while (!sweepStarted) await sleep(10);
+        // The sweep is still held, and the store still serves calls.
+        await store.store([
+          { entry: makeEntry("a"), maxStoreForSeconds: 60 },
+        ]);
+        assert.equal((await store.get("a", noParams)).length, 1);
 
-        releaseDelete();
+        release.resolve();
         await store[Symbol.asyncDispose]();
-        assert.equal(await fixture.rowCount("a"), 0);
-        assert.equal(await fixture.rowCount("b"), 1);
+        assert.equal(fixture.sweepCount(), 1);
       } finally {
         await fixture.cleanup();
       }
     });
 
-    it("deletes expired rows after a getMany", async () => {
+    it("logs a failed throttled sweep and does not fail the call", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore();
-        await store.store([
-          { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
-          { entry: makeEntry("b"), maxStoreForSeconds: 0.125 },
-          { entry: makeEntry("c"), maxStoreForSeconds: 60 },
-        ]);
-        await sleep(500);
+        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const failure = new Error("sweep failed");
+        fixture.hooks.beforeQuery = (text) => {
+          if (isSweepStatement(text)) throw failure;
+        };
 
-        const result = await store.getMany(
-          ["a", "b", "c", "a"].map((id) => ({ id, params: formatParams })),
-        );
+        assert.deepEqual(await store.get("a", noParams), []);
+        await store[Symbol.asyncDispose]();
+
         assert.deepEqual(
-          result.map((entries) => {
-            assert.ok(!(entries instanceof Error));
-            return entries.map(({ content }) => content);
-          }),
-          [[], [], ["c"], []],
+          fixture.logs.filter(({ level }) => level === "error"),
+          [
+            {
+              level: "error",
+              message: "failed to sweep expired entries",
+              data: failure,
+            },
+          ],
         );
-
-        await store[Symbol.asyncDispose]();
-        assert.equal(await fixture.rowCount("a"), 0);
-        assert.equal(await fixture.rowCount("b"), 0);
-        assert.equal(await fixture.rowCount("c"), 1);
-      } finally {
-        await fixture.cleanup();
-      }
-    });
-
-    it("logs a failed delete and does not fail the read", async () => {
-      const fixture = expiryFixture();
-      try {
-        const store = fixture.createStore();
-        await store.store([
-          { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
-        ]);
-        await sleep(500);
-
-        const failure = new Error("delete failed");
-        fixture.hooks.onDelete = () => Promise.reject(failure);
-
-        assert.deepEqual(await store.get("a", noParams), []);
-        await store[Symbol.asyncDispose]();
-        const result = await store.getMany([{ id: "a", params: noParams }]);
-        assert.deepEqual(result, [[]]);
-        await store[Symbol.asyncDispose]();
-
-        const errors = fixture.logs.filter(({ level }) => level === "error");
-        assert.equal(errors.length, 2);
-        for (const { message, data } of errors) {
-          assert.equal(message, "failed to delete expired entries");
-          assert.deepEqual(data, { ids: ["a"], error: failure });
-        }
-        // The row stays until a later read deletes it.
-        assert.equal(await fixture.rowCount("a"), 1);
+        // The explicit sweep rejects instead.
+        await assert.rejects(store.sweepExpiredEntries(), failure);
       } finally {
         await fixture.cleanup();
       }
@@ -249,7 +400,22 @@ describe(
       }
     });
 
-    it("adds expires_at to a table created without it, and keeps old rows readable", async () => {
+    it("creates the partial expires_at index with a new table", async () => {
+      const fixture = expiryFixture();
+      try {
+        const store = fixture.createStore();
+        await store.get("a", noParams);
+        assert.equal(await fixture.expiresAtIndexIsValid(), true);
+        assert.equal(
+          fixture.queries.some((text) => /index concurrently/i.test(text)),
+          false,
+        );
+      } finally {
+        await fixture.cleanup();
+      }
+    });
+
+    it("adds expires_at and builds its index concurrently on a table created without them", async () => {
       const fixture = expiryFixture();
       try {
         await fixture.pool.query(`create schema "${fixture.schemaName}"`);
@@ -270,27 +436,54 @@ describe(
           (await store.get("old", noParams)).map(({ content }) => content),
           ["old"],
         );
-
         const { rows } = await fixture.pool.query(
           `select expires_at from ${fixture.qualified}
            where resource_id = 'old'`,
         );
         assert.deepEqual(rows, [{ expires_at: null }]);
 
-        await store.store([
-          { entry: makeEntry("new"), maxStoreForSeconds: 0.125 },
-        ]);
-        await sleep(500);
-        assert.deepEqual(await store.get("new", noParams), []);
-        assert.equal((await store.get("old", noParams)).length, 1);
+        // Disposal waits for the background index build.
+        await store[Symbol.asyncDispose]();
+        assert.equal(await fixture.expiresAtIndexIsValid(), true);
+        assert.ok(
+          fixture.queries.some((text) =>
+            /create index concurrently/i.test(text),
+          ),
+        );
 
-        // A second store on the same table does not fail on the column.
+        // Old rows never expire, so a sweep keeps them.
+        assert.equal(await store.sweepExpiredEntries(), 0);
+        assert.equal(await fixture.rowCount("old"), 1);
+
+        // A second store on the same table finds the column and the index.
+        const before = fixture.queries.length;
         const second = fixture.createStore();
         assert.equal((await second.get("old", noParams)).length, 1);
-        await store[Symbol.asyncDispose]();
+        await second[Symbol.asyncDispose]();
+        assert.equal(
+          fixture.queries
+            .slice(before)
+            .some((text) => /alter table|create index concurrently/i.test(text)),
+          false,
+        );
       } finally {
         await fixture.cleanup();
       }
+    });
+
+    it("rejects invalid sweep options", () => {
+      const pool = new pg.Pool();
+      const make = (opts: StoreOptions) =>
+        new PostgresStore(pool, {
+          schemaName: "unused",
+          tableName: "unused",
+          assumeIsInitialized: true,
+          ...opts,
+        });
+      assert.throws(() => make({ expirySweepIntervalSeconds: -1 }), RangeError);
+      assert.throws(() => make({ expirySweepBatchSize: 0 }), RangeError);
+      assert.throws(() => make({ expirySweepMaxBatches: 1.5 }), RangeError);
+      void pool.end();
     });
   },
 );

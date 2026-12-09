@@ -190,8 +190,8 @@ export type Store<
    * manage that.
    *
    * Shutdown does not imply a uniform drain guarantee. MemoryStore only stops
-   * periodic cleanup. PostgresStore waits for its expired-row deletes and
-   * leaves the supplied pool open. SqliteStore drains accepted worker tasks
+   * periodic cleanup. PostgresStore waits for its background work (expiry
+   * sweep, index build) and leaves the supplied pool open. SqliteStore drains accepted worker tasks
    * unless shutdown fails or times out. Await operation promises when their
    * completion or errors matter.
    */

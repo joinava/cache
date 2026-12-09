@@ -56,6 +56,10 @@ const MAX_REQUESTS_PER_GET_MANY_QUERY = 1_000;
  */
 const MAX_RECORDED_STORE_FOR_SECONDS = 1e11;
 
+const DEFAULT_EXPIRY_SWEEP_INTERVAL_SECONDS = 300;
+const DEFAULT_EXPIRY_SWEEP_BATCH_SIZE = 1_000;
+const DEFAULT_EXPIRY_SWEEP_MAX_BATCHES = 10;
+
 /**
  * The SQL predicate that is true when a row has expired. A null `expires_at`
  * never expires. Every statement uses the database clock (`now()`), so all
@@ -180,17 +184,35 @@ function varyMatchesParamsSql(
  *
  * Expiry: `store` records each row's expiry time in the `expires_at` column,
  * computed from the entry's `maxStoreForSeconds` with the database clock.
- * `get` and `getMany` do not return expired rows. When a read finds expired
- * rows, it starts a delete for them and returns without waiting for it. A
- * failed delete is logged and does not fail the read. The store runs no
- * background sweep, so an expired row that no read finds stays in the table.
+ * `get` and `getMany` never return expired rows, whether or not a sweep has
+ * deleted them yet. A sweep deletes expired rows:
+ *
+ * - Each store instance runs at most one sweep per `expirySweepIntervalSeconds`.
+ *   Any `get`, `getMany` or `store` call can start it. The call does not wait
+ *   for the sweep. A failed sweep is logged and does not fail the call.
+ * - A sweep deletes in batches of `expirySweepBatchSize` rows. When a batch is
+ *   full, it runs another, up to `expirySweepMaxBatches` batches per sweep.
+ * - Each batch locks its rows with `FOR UPDATE SKIP LOCKED`, so sweeps from
+ *   several processes do not block each other or writers.
+ * - A partial index on `expires_at` (where it is not null) keeps each batch
+ *   from scanning the whole table.
+ * - {@link PostgresStore.sweepExpiredEntries} runs a sweep now, without the
+ *   throttle.
+ *
  * Expiry only removes rows; it does not change which entries the cache serves.
  * Freshness and `maxStale` decide that.
  *
  * Tables created before the `expires_at` column existed get the column when
  * the store initializes. Their old rows have a null `expires_at`, so they never
- * expire. If you pass `assumeIsInitialized: true`, add the column yourself:
- * `alter table <table> add column if not exists expires_at timestamptz`.
+ * expire. The store also builds the missing index with
+ * `CREATE INDEX CONCURRENTLY`, without making initialization wait. If you pass
+ * `assumeIsInitialized: true`, create both yourself:
+ *
+ * ```sql
+ * alter table "<schema>"."<table>" add column if not exists expires_at timestamptz;
+ * create index concurrently if not exists "<table>_expires_at_idx"
+ *   on "<schema>"."<table>" (expires_at) where expires_at is not null;
+ * ```
  *
  * `getMany` reads up to {@link MAX_REQUESTS_PER_GET_MANY_QUERY} requests in one
  * round trip (see its docs), so
@@ -212,13 +234,20 @@ export default class PostgresStore<
   private readonly db: Kysely<CacheTables<Spec, Validators, Params>>;
   /** Promise that resolves when the required tables are initialized */
   private ensureInitializedPromise: Promise<void>;
+  private readonly expirySweep: {
+    intervalMs: number;
+    batchSize: number;
+    maxBatches: number;
+  };
+  /** When this instance last started a throttled sweep (`performance.now()`). */
+  private lastSweepStartedAt = -Infinity;
+  /** The throttled sweep in progress, if any. */
+  private runningSweep: Promise<void> | undefined;
   /**
-   * Deletes of expired rows that reads started and did not wait for. The set
-   * lets `[Symbol.asyncDispose]` wait for them. The id set stops concurrent
-   * reads of the same resource from starting duplicate deletes.
+   * Background work that no caller waits for: the throttled sweep and the
+   * index build for existing tables. `[Symbol.asyncDispose]` waits for it.
    */
-  private readonly pendingExpiredDeletes = new Set<Promise<void>>();
-  private readonly idsWithPendingExpiredDelete = new Set<string>();
+  private readonly backgroundTasks = new Set<Promise<void>>();
 
   private readonly logInfo: Bind2<Logger, "postgres-store", "info">;
   private readonly logTrace: Bind2<Logger, "postgres-store", "trace">;
@@ -234,6 +263,13 @@ export default class PostgresStore<
    * @param opts.tableName - The name of the table to use
    * @param opts.logger - Optional custom logger to use. Defaults to using
    *  the debug module with the @zingage/cache:postgres-store namespace
+   * @param opts.expirySweepIntervalSeconds - The shortest time between two
+   *  throttled sweeps of expired rows by this instance. Default: 300. Pass
+   *  `Infinity` to turn the throttled sweep off.
+   * @param opts.expirySweepBatchSize - The most rows one sweep batch deletes.
+   *  Default: 1,000.
+   * @param opts.expirySweepMaxBatches - The most batches one sweep runs.
+   *  Default: 10.
    */
   constructor(
     pool: PostgresPool,
@@ -242,8 +278,33 @@ export default class PostgresStore<
       tableName: string;
       logger?: Logger;
       assumeIsInitialized?: boolean;
+      expirySweepIntervalSeconds?: number;
+      expirySweepBatchSize?: number;
+      expirySweepMaxBatches?: number;
     },
   ) {
+    const {
+      expirySweepIntervalSeconds = DEFAULT_EXPIRY_SWEEP_INTERVAL_SECONDS,
+      expirySweepBatchSize = DEFAULT_EXPIRY_SWEEP_BATCH_SIZE,
+      expirySweepMaxBatches = DEFAULT_EXPIRY_SWEEP_MAX_BATCHES,
+    } = opts;
+    if (!(expirySweepIntervalSeconds >= 0)) {
+      throw new RangeError("expirySweepIntervalSeconds must be 0 or more");
+    }
+    for (const [name, value] of [
+      ["expirySweepBatchSize", expirySweepBatchSize],
+      ["expirySweepMaxBatches", expirySweepMaxBatches],
+    ] as const) {
+      if (!Number.isSafeInteger(value) || value < 1) {
+        throw new RangeError(`${name} must be a positive integer`);
+      }
+    }
+    this.expirySweep = {
+      intervalMs: expirySweepIntervalSeconds * 1000,
+      batchSize: expirySweepBatchSize,
+      maxBatches: expirySweepMaxBatches,
+    };
+
     const unboundLogger =
       opts.logger ?? defaultLoggersByComponent["postgres-store"];
 
@@ -271,12 +332,11 @@ export default class PostgresStore<
       id,
       params,
     });
+    this.maybeStartSweep();
     await this.ensureInitializedPromise;
 
     signal?.throwIfAborted();
 
-    // Expired rows come back with a null entry, so their payload never leaves
-    // the database. We only need to know that they exist, to delete them.
     const result = await this.db
       .selectFrom(this.tableName)
       .where("resource_id", "=", id)
@@ -286,27 +346,22 @@ export default class PostgresStore<
           sql`${jsonStringify(params)}::jsonb`,
         ),
       )
-      .select("resource_id")
-      .select([
-        isExpiredSql(sql.ref("expires_at")).as("expired"),
-        sql<TableEntry<Spec, Validators, Params> | null>`case when ${isExpiredSql(sql.ref("expires_at"))} then null else entry end`.as(
-          "entry",
-        ),
-      ])
+      .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
+      .select(["resource_id", "entry"])
       .execute();
 
-    this.deleteExpiredRowsInBackground(result);
     signal?.throwIfAborted();
 
     const entries = result
-      .flatMap((row) =>
-        row.resource_id === id && !row.expired && row.entry !== null
-          ? [row.entry as TableEntry<Spec, Validators, Params>]
-          : [],
-      )
-      .map((entry) =>
+      .filter((row) => row.resource_id === id)
+      .map((it) =>
         this.deserializeEntry(
-          entry as unknown as TableEntry<Spec, Validators, Params, Id>,
+          it.entry satisfies TableEntry<
+            Spec,
+            Validators,
+            Params,
+            Spec["id"]
+          > as unknown as TableEntry<Spec, Validators, Params, Id>,
         ),
       );
 
@@ -338,6 +393,7 @@ export default class PostgresStore<
     this.logTrace("querying for multiple entries", {
       requestCount: requests.length,
     });
+    this.maybeStartSweep();
 
     if (requests.length === 0) {
       return [] as StoreGetManyResult<Spec, Reqs, Validators, Params, never>;
@@ -350,8 +406,7 @@ export default class PostgresStore<
     type RequestRow = {
       request_index: number;
       resource_id: string;
-      expired: boolean;
-      entry: TableEntry<Spec, Validators, Params> | null;
+      entry: TableEntry<Spec, Validators, Params>;
     };
     const rowBatches: RequestRow[][] = [];
     for (const [batchIndex, requestsChunk] of chunk(
@@ -366,16 +421,14 @@ export default class PostgresStore<
             sql`(${offset + index}::integer, ${id}::text, ${jsonStringify(params)}::jsonb)`,
         ),
       );
-      const expired = isExpiredSql(sql.ref("t.expires_at"));
-      const batch = await sql<RequestRow>`select r.request_index, t.resource_id,
-          ${expired} as expired,
-          case when ${expired} then null else t.entry end as entry
+      const batch =
+        await sql<RequestRow>`select r.request_index, t.resource_id, t.entry
         from ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} as t
         inner join (values ${values}) as r(request_index, resource_id, params)
           on t.resource_id = r.resource_id
         where ${varyMatchesParamsSql(sql.ref("t.vary"), sql.ref("r.params"))}
+          and not ${isExpiredSql(sql.ref("t.expires_at"))}
       `.execute(this.db);
-      this.deleteExpiredRowsInBackground(batch.rows);
       signal?.throwIfAborted();
       rowBatches.push(batch.rows);
     }
@@ -386,9 +439,7 @@ export default class PostgresStore<
     const entriesByRequest = Map.groupBy(
       rows.flatMap((row) => {
         const id = requests[row.request_index]!.id;
-        if (row.resource_id !== id || row.expired || row.entry === null) {
-          return [];
-        }
+        if (row.resource_id !== id) return [];
         const entry = this.deserializeEntry(row.entry);
         return entry.id === id
           ? [{ requestIndex: row.request_index, entry }]
@@ -409,6 +460,7 @@ export default class PostgresStore<
     entries: readonly StoreEntryInput<Spec, Validators, Params>[],
   ): Promise<readonly StoreEntryResult[]> {
     this.logTrace("storing entries", entries);
+    this.maybeStartSweep();
     await this.ensureInitializedPromise;
 
     // Early return if there are no entries to store
@@ -564,48 +616,70 @@ export default class PostgresStore<
   }
 
   /**
-   * Deletes the expired rows that a read found, without making the read wait.
-   * The delete checks expiry again, so it never removes a row that a
-   * concurrent `store` has just replaced with a live one. It deletes every
-   * expired row of the resource, including variants the read did not match.
-   * A failure is logged, not thrown.
+   * Deletes expired rows now, without the throttle, and resolves with the
+   * number of rows deleted. It runs batches of `expirySweepBatchSize` rows
+   * while each batch is full, up to `expirySweepMaxBatches` batches, so a call
+   * can leave expired rows behind. Each batch is its own statement and skips
+   * rows that another transaction has locked. Unlike the throttled sweep, this
+   * method rejects when a batch fails.
    */
-  private deleteExpiredRowsInBackground(
-    rows: readonly { resource_id: string; expired: boolean }[],
-  ): void {
-    const ids = [
-      ...new Set(
-        rows.flatMap((row) =>
-          row.expired && !this.idsWithPendingExpiredDelete.has(row.resource_id)
-            ? [row.resource_id]
-            : [],
-        ),
-      ),
-    ];
-    if (ids.length === 0) return;
+  async sweepExpiredEntries(): Promise<number> {
+    await this.ensureInitializedPromise;
+    const table = sql.id(
+      this.tableNameData.schemaName,
+      this.tableNameData.tableName,
+    );
+    let deleted = 0;
+    for (let batch = 0; batch < this.expirySweep.maxBatches; batch += 1) {
+      // `expires_at is not null` lets the planner use the partial index.
+      const result = await sql`delete from ${table}
+        where (resource_id, vary) in (
+          select resource_id, vary from ${table}
+          where expires_at is not null and expires_at <= now()
+          limit ${this.expirySweep.batchSize}
+          for update skip locked
+        )`.execute(this.db);
+      const count = Number(result.numAffectedRows ?? 0n);
+      deleted += count;
+      if (count < this.expirySweep.batchSize) break;
+    }
+    this.logTrace("swept expired entries", { deleted });
+    return deleted;
+  }
 
-    for (const id of ids) this.idsWithPendingExpiredDelete.add(id);
-    const pending: Promise<void> = this.db
-      .deleteFrom(this.tableName)
-      .where("resource_id", "in", ids)
-      .where(isExpiredSql(sql.ref("expires_at")))
-      .execute()
-      .then(
-        (result) => {
-          this.logTrace("deleted expired entries", {
-            ids,
-            count: result.reduce((n, r) => n + Number(r.numDeletedRows), 0),
-          });
-        },
-        (error: unknown) => {
-          this.logError("failed to delete expired entries", { ids, error });
-        },
-      )
-      .finally(() => {
-        for (const id of ids) this.idsWithPendingExpiredDelete.delete(id);
-        this.pendingExpiredDeletes.delete(pending);
-      });
-    this.pendingExpiredDeletes.add(pending);
+  /**
+   * Starts a sweep if this instance has not started one within the sweep
+   * interval and none is running. The caller does not wait for it. A failure
+   * is logged, not thrown.
+   */
+  private maybeStartSweep(): void {
+    const now = performance.now();
+    if (
+      this.expirySweep.intervalMs === Infinity ||
+      this.runningSweep !== undefined ||
+      now - this.lastSweepStartedAt < this.expirySweep.intervalMs
+    ) {
+      return;
+    }
+    this.lastSweepStartedAt = now;
+    const sweep = this.sweepExpiredEntries().then(
+      () => undefined,
+      (error: unknown) => {
+        this.logError("failed to sweep expired entries", error);
+      },
+    );
+    this.runningSweep = sweep;
+    this.trackBackgroundTask(
+      sweep.finally(() => {
+        this.runningSweep = undefined;
+      }),
+    );
+  }
+
+  /** Tracks a promise that never rejects, for `[Symbol.asyncDispose]`. */
+  private trackBackgroundTask(task: Promise<void>): void {
+    this.backgroundTasks.add(task);
+    void task.finally(() => this.backgroundTasks.delete(task));
   }
 
   /**
@@ -655,13 +729,11 @@ export default class PostgresStore<
   }
 
   async [Symbol.asyncDispose]() {
-    // The caller owns the pool and closes it. We only wait for deletes of
-    // expired rows that reads started, so they don't run on a closed pool.
-    // These deletes never reject; failures are already logged.
-    this.logInfo(
-      "[Symbol.asyncDispose] called; waiting for pending expired-row deletes",
-    );
-    await Promise.all(this.pendingExpiredDeletes);
+    // The caller owns the pool and closes it. We only wait for background
+    // work (the sweep and the index build), so it doesn't run on a closed
+    // pool. That work never rejects; failures are already logged.
+    this.logInfo("[Symbol.asyncDispose] called; waiting for background work");
+    await Promise.all(this.backgroundTasks);
   }
 
   private getTableNameData(schemaName: string, tableName: string) {
@@ -691,60 +763,151 @@ export default class PostgresStore<
   private async ensureInitialized() {
     this.logTrace("initializing database schema and table");
     try {
-      await this.db.transaction().execute(async (tx) => {
-        await tx.schema
-          .createSchema(this.tableNameData.schemaName)
-          .ifNotExists()
-          .execute();
+      const needsExpiresAtIndexBuild = await this.db
+        .transaction()
+        .execute(async (tx) => {
+          await tx.schema
+            .createSchema(this.tableNameData.schemaName)
+            .ifNotExists()
+            .execute();
 
-        await tx.schema
-          .createTable(this.tableName)
-          .ifNotExists()
-          .addColumn("resource_id", "text", (col) => col.notNull())
-          .addColumn("vary", "jsonb", (col) => col.notNull())
-          .addColumn("entry", "jsonb", (col) => col.notNull())
-          .addColumn("expires_at", "timestamptz")
-          .addPrimaryKeyConstraint(`${this.tableNameData.tableName}_pkey`, [
-            "resource_id",
-            "vary",
-          ])
-          .execute();
+          const tableExisted = await this.relationExists(
+            tx,
+            this.tableNameData.tableName,
+          );
 
-        // Tables created by older versions lack `expires_at`. Check first, so
-        // that startup takes the ALTER TABLE lock only when the column is
-        // missing. Old rows get null, so they never expire.
-        const { rows: expiresAtColumn } = await sql`
-          select 1 from information_schema.columns
-          where table_schema = ${this.tableNameData.schemaName}
-            and table_name = ${this.tableNameData.tableName}
-            and column_name = 'expires_at'
-        `.execute(tx);
-        if (expiresAtColumn.length === 0) {
-          // `if not exists` covers two processes that start at the same time.
-          await sql`alter table ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)}
-            add column if not exists expires_at timestamptz`.execute(tx);
-        }
+          await tx.schema
+            .createTable(this.tableName)
+            .ifNotExists()
+            .addColumn("resource_id", "text", (col) => col.notNull())
+            .addColumn("vary", "jsonb", (col) => col.notNull())
+            .addColumn("entry", "jsonb", (col) => col.notNull())
+            .addColumn("expires_at", "timestamptz")
+            .addPrimaryKeyConstraint(`${this.tableNameData.tableName}_pkey`, [
+              "resource_id",
+              "vary",
+            ])
+            .execute();
 
-        // I was wondering whether to use the default jsonb_ops index or jsonb_path_ops index.
-        // The second one should be faster for containment queries, but the documentation says:
-        //    "A disadvantage of the jsonb_path_ops approach is that it produces no index entries
-        //    for JSON structures not containing any values, such as {"a": {}}.
-        //    If a search for documents containing such a structure is requested, it will require a full-index scan,
-        //    which is quite slow. jsonb_path_ops is therefore ill-suited for applications that often perform such searches."
-        // Seeing as we'll have empty vary values very often, I decided to use the default jsonb_ops index.
-        // We can come back to this and add a special handling for empty vary values if we need the performance boost.
-        await tx.schema
-          .createIndex(`${this.tableName}_vary_idx`)
-          .ifNotExists()
-          .on(this.tableName)
-          .using("gin")
-          .column("vary")
-          .execute();
+          // Tables created by older versions lack `expires_at`. Check first, so
+          // that startup takes the ALTER TABLE lock only when the column is
+          // missing. Old rows get null, so they never expire.
+          const { rows: expiresAtColumn } = await sql`
+            select 1 from information_schema.columns
+            where table_schema = ${this.tableNameData.schemaName}
+              and table_name = ${this.tableNameData.tableName}
+              and column_name = 'expires_at'
+          `.execute(tx);
+          if (expiresAtColumn.length === 0) {
+            // `if not exists` covers two processes that start at the same time.
+            await sql`alter table ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)}
+              add column if not exists expires_at timestamptz`.execute(tx);
+          }
+
+          // I was wondering whether to use the default jsonb_ops index or jsonb_path_ops index.
+          // The second one should be faster for containment queries, but the documentation says:
+          //    "A disadvantage of the jsonb_path_ops approach is that it produces no index entries
+          //    for JSON structures not containing any values, such as {"a": {}}.
+          //    If a search for documents containing such a structure is requested, it will require a full-index scan,
+          //    which is quite slow. jsonb_path_ops is therefore ill-suited for applications that often perform such searches."
+          // Seeing as we'll have empty vary values very often, I decided to use the default jsonb_ops index.
+          // We can come back to this and add a special handling for empty vary values if we need the performance boost.
+          await tx.schema
+            .createIndex(`${this.tableName}_vary_idx`)
+            .ifNotExists()
+            .on(this.tableName)
+            .using("gin")
+            .column("vary")
+            .execute();
+
+          // A new table is empty, so building the expiry index here is cheap.
+          // On an existing table, a plain CREATE INDEX would block writes while
+          // it builds, so we build it CONCURRENTLY after the transaction.
+          if (!tableExisted) {
+            await sql`create index if not exists ${sql.id(this.expiresAtIndexName)}
+              on ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} (expires_at)
+              where expires_at is not null`.execute(tx);
+            return false;
+          }
+          return !(await this.relationExists(tx, this.expiresAtIndexName));
       });
+      if (needsExpiresAtIndexBuild) {
+        this.trackBackgroundTask(this.buildExpiresAtIndexConcurrently());
+      } else {
+        this.trackBackgroundTask(this.warnIfExpiresAtIndexIsInvalid());
+      }
       this.logInfo("database schema and table initialized successfully");
     } catch (error) {
       this.logError("failed to initialize database schema and table", error);
       throw error;
+    }
+  }
+
+  /** The partial index on `expires_at` that the sweep uses. */
+  private get expiresAtIndexName() {
+    return `${this.tableNameData.tableName}_expires_at_idx`;
+  }
+
+  /** A quoted `"schema"."name"` string for `to_regclass`. */
+  private regclassName(name: string): string {
+    const quote = (part: string) => `"${part.replaceAll('"', '""')}"`;
+    return `${quote(this.tableNameData.schemaName)}.${quote(name)}`;
+  }
+
+  /** Whether a table or index with this name exists in the store's schema. */
+  private async relationExists(
+    db: Kysely<CacheTables<Spec, Validators, Params>>,
+    name: string,
+  ): Promise<boolean> {
+    const { rows } = await sql<{ exists: boolean }>`select to_regclass(${this.regclassName(name)}) is not null as exists`.execute(db);
+    return rows[0]!.exists;
+  }
+
+  /**
+   * Builds the expiry index on an existing table without blocking writes.
+   * Initialization does not wait for it; until it is valid, sweeps scan the
+   * table. A failure is logged, not thrown.
+   */
+  private async buildExpiresAtIndexConcurrently(): Promise<void> {
+    try {
+      this.logInfo("building expires_at index concurrently", {
+        index: this.expiresAtIndexName,
+      });
+      // CONCURRENTLY cannot run inside a transaction block.
+      await sql`create index concurrently if not exists ${sql.id(this.expiresAtIndexName)}
+        on ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} (expires_at)
+        where expires_at is not null`.execute(this.db);
+      this.logInfo("built expires_at index", {
+        index: this.expiresAtIndexName,
+      });
+    } catch (error) {
+      this.logError("failed to build expires_at index", {
+        index: this.expiresAtIndexName,
+        error,
+      });
+    }
+  }
+
+  /**
+   * A failed concurrent build leaves an invalid index, and `if not exists`
+   * then skips it. We only warn: the index also reads as invalid while
+   * another process is still building it, so dropping it here could break
+   * that build.
+   */
+  private async warnIfExpiresAtIndexIsInvalid(): Promise<void> {
+    try {
+      const { rows } = await sql<{ indisvalid: boolean }>`
+        select indisvalid from pg_index
+        where indexrelid = to_regclass(${this.regclassName(this.expiresAtIndexName)})
+      `.execute(this.db);
+      if (rows[0]?.indisvalid === false) {
+        this.logWarn(
+          "expires_at index is invalid; if no build is running, drop it so the next start rebuilds it",
+          { index: this.expiresAtIndexName },
+        );
+      }
+    } catch (error) {
+      this.logWarn("failed to check expires_at index", { error });
     }
   }
 

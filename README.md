@@ -161,16 +161,23 @@ SQL text bindings replace lone UTF-16 surrogates in IDs with U+FFFD. Both SQL st
 
 `PostgresStore` honors each entry's storage limit (`maxStoreForSeconds`, which the cache computes from `storeFor` and the entry's other directives). `store` records the row's expiry time in a nullable `expires_at` column. Null means the row never expires. The store computes and checks expiry with the database clock, so all application servers agree.
 
-- `get` and `getMany` do not return expired rows. Expired rows' payloads do not leave the database.
-- When a read finds expired rows, it starts a delete for them and does not wait for it. A failed delete is logged at `error` level and does not fail the read.
-- The store runs no background sweep. An expired row that no read finds stays in the table until a later read or `store` replaces it.
+- `get` and `getMany` never return expired rows, whether or not a sweep has deleted them yet. Correctness does not depend on the sweep.
+- A sweep deletes expired rows, including rows that no one reads again. Each store instance runs at most one sweep per `expirySweepIntervalSeconds` (default 300). Any `get`, `getMany` or `store` call can start it. The call does not wait for it. A failed sweep is logged at `error` level and does not fail the call. Pass `Infinity` to turn the throttled sweep off.
+- A sweep deletes in batches of `expirySweepBatchSize` rows (default 1,000). When a batch is full, it runs another at once, up to `expirySweepMaxBatches` batches per sweep (default 10).
+- Each batch selects its rows with `FOR UPDATE SKIP LOCKED`. So sweeps from several processes do not block each other, readers or writers.
+- A partial index on `expires_at` (where it is not null) keeps each batch from scanning the whole table.
+- `store.sweepExpiredEntries()` runs a sweep now, without the throttle, and resolves with the number of rows deleted. It rejects if a batch fails.
 - Change detection treats an expired row as absent, so the next `store` into its slot reports `is-new`.
 - Expiry only removes rows. Freshness and `maxStale` decide which entries the cache serves.
 
-The store adds `expires_at` to an existing table when it initializes. Old rows get null, so they never expire; a new `store` of the same slot sets its expiry. If you pass `assumeIsInitialized: true`, add the column yourself before you deploy:
+When the store initializes on an existing table, it adds the `expires_at` column if it is missing. Old rows get null, so they never expire; a new `store` of the same slot sets its expiry. If the index is missing, the store builds it with `CREATE INDEX CONCURRENTLY`, so writes are not blocked, and initialization does not wait for the build. A failed concurrent build leaves an invalid index. The store logs a warning when it finds one. If no build is running, drop the index so the next start rebuilds it.
+
+If you pass `assumeIsInitialized: true`, create both yourself before you deploy:
 
 ```sql
-alter table <schema>.<table> add column if not exists expires_at timestamptz;
+alter table "<schema>"."<table>" add column if not exists expires_at timestamptz;
+create index concurrently if not exists "<table>_expires_at_idx"
+  on "<schema>"."<table>" (expires_at) where expires_at is not null;
 ```
 
 ## Key Files
@@ -311,7 +318,7 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Store shutdown
 
-MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for deletes of expired rows that reads started, and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
+MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for its background work (the expiry sweep and the index build), and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
 
 ### Read timing and batching
 
