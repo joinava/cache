@@ -123,9 +123,15 @@ export function validatorsAsStored(
   return JSON.parse(JSON.stringify(validators)) as Partial<AnyValidators>;
 }
 
+/**
+ * Whether the entry is fresh at `at`. As in HTTP, an entry is fresh while its
+ * age is below its freshness lifetime (RFC 9111, section 4.2:
+ * `response_is_fresh = (freshness_lifetime > current_age)`). So an entry with
+ * `freshUntilAge: 0` is never fresh, not even in the instant it is stored.
+ */
 export function isFresh(it: AnyNormalizedProducerResultResource, at: Date) {
   const ageAt = age(it, at);
-  return ageAt >= 0 && ageAt <= it.directives.freshUntilAge;
+  return ageAt >= 0 && ageAt < it.directives.freshUntilAge;
 }
 
 // Note: Unusable entries may still have validation info; in that way, they
@@ -178,8 +184,9 @@ export function classify(
   );
 
   // A fresh entry (by the effective freshness), and which we've already checked
-  // satisifies the consumer's maxAge, is always usable.
-  if (ageAtDate <= effectiveFreshUntilAge) {
+  // satisifies the consumer's maxAge, is always usable. As in `isFresh`, an
+  // entry is fresh only while its age is below the freshness lifetime.
+  if (ageAtDate < effectiveFreshUntilAge) {
     return EntryClassification.Usable;
   }
 
@@ -223,9 +230,12 @@ export function classify(
 
   // Use maxStale value that are the minimums of the consumer and producer's
   // respective maxStale entries, to make sure we're satisfying both parties'
-  // requirements.
+  // requirements. Each window is half-open, like the freshness lifetime: a
+  // window of N seconds covers staleness from 0 up to, but not including, N.
+  // So a window of 0 never applies, and an entry stops being potentially
+  // useful at the age that `potentiallyUsefulFor` computes.
   if (
-    staleness <=
+    staleness <
     Math.min(
       finalConsumerMaxStale.withoutRevalidation,
       finalProducerMaxStale.withoutRevalidation,
@@ -235,7 +245,7 @@ export function classify(
   }
 
   if (
-    staleness <=
+    staleness <
     Math.min(
       finalConsumerMaxStale.whileRevalidate,
       finalProducerMaxStale.whileRevalidate,
@@ -245,7 +255,7 @@ export function classify(
   }
 
   if (
-    staleness <=
+    staleness <
     Math.min(finalConsumerMaxStale.ifError, finalProducerMaxStale.ifError)
   ) {
     return EntryClassification.UsableIfError;

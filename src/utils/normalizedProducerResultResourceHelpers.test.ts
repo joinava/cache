@@ -48,6 +48,43 @@ describe("NormalizedProducerResultResourceHelpers", () => {
     });
   });
 
+  describe("#isFresh", () => {
+    const at = new Date("January 2, 2019 00:00 UTC");
+
+    it("treats an entry as stale once its age reaches freshUntilAge (RFC 9111 4.2)", () => {
+      expect(
+        sut.isFresh(dummyEntryData({ freshUntilAge: 10 }, 10, {}, at), at),
+      ).to.eq(false);
+      expect(
+        sut.isFresh(dummyEntryData({ freshUntilAge: 10 }, 9, {}, at), at),
+      ).to.eq(true);
+    });
+
+    it("never treats a freshUntilAge: 0 entry as fresh, not even at age 0", () => {
+      const entry = dummyEntryData({ freshUntilAge: 0 }, 0, {}, at);
+      expect(sut.isFresh(entry, at)).to.eq(false);
+      expect(sut.classify(entry, {}, at)).to.eq(
+        sut.EntryClassification.Unusable,
+      );
+    });
+
+    it("does not serve an entry with all-zero maxStale at age 0", () => {
+      const entry = dummyEntryData(
+        {
+          freshUntilAge: 0,
+          maxStale: { withoutRevalidation: 0, whileRevalidate: 0, ifError: 0 },
+        },
+        0,
+        {},
+        at,
+      );
+      expect(sut.classify(entry, {}, at)).to.eq(
+        sut.EntryClassification.Unusable,
+      );
+      expect(sut.potentiallyUsefulFor(entry, at)).to.eq(0);
+    });
+  });
+
   describe("classifying an entry's usability", () => {
     // There are 8 possible broad states here:
     //  - there are two relevant consumer directives, maxAge and maxStale,
@@ -108,9 +145,11 @@ describe("NormalizedProducerResultResourceHelpers", () => {
         fc.assert(
           fc.property(AllNormalizedProducerDirectivesArb, (producerDirs) => {
             const { freshUntilAge, maxStale } = producerDirs;
+            // An entry with freshUntilAge: 0 is never fresh, not even at age 0.
+            fc.pre(freshUntilAge > 0);
             const initialAge = Math.min(MAX_INITIAL_AGE, freshUntilAge / 2);
             const freshEntry = dummyEntryData({ freshUntilAge }, initialAge);
-            // Evaluate at the entry timestamp, including freshUntilAge: 0.
+            // Evaluate at the entry timestamp.
             const now = freshEntry.date;
 
             expect(sut.classify(freshEntry, { maxStale }, now)).to.eq(
@@ -132,12 +171,14 @@ describe("NormalizedProducerResultResourceHelpers", () => {
             const now = new Date();
             const staleBy = sut.age(staleEntry, now) - freshUntilAge;
 
+            // Each stale window is half-open: a window of N seconds ends
+            // before staleness N.
             expect(sut.classify(staleEntry, { maxStale }, now)).to.eq(
-              staleBy <= maxStale.withoutRevalidation
+              staleBy < maxStale.withoutRevalidation
                 ? sut.EntryClassification.Usable
-                : staleBy <= maxStale.whileRevalidate
+                : staleBy < maxStale.whileRevalidate
                   ? sut.EntryClassification.UsableWhileRevalidate
-                  : staleBy <= maxStale.ifError
+                  : staleBy < maxStale.ifError
                     ? sut.EntryClassification.UsableIfError
                     : sut.EntryClassification.Unusable,
             );
@@ -298,6 +339,8 @@ describe("NormalizedProducerResultResourceHelpers", () => {
                 consumerDirs.maxStale?.freshUntilAge ?? MAX_INITIAL_AGE,
                 producerDirs.freshUntilAge,
               );
+              // With an effective lifetime of 0, no entry is fresh.
+              fc.pre(effectiveFreshUntilAge > 0);
 
               const freshEntry = dummyEntryData(
                 producerDirs,
