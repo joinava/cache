@@ -56,9 +56,57 @@ const MAX_REQUESTS_PER_GET_MANY_QUERY = 1_000;
  */
 const MAX_RECORDED_STORE_FOR_SECONDS = 1e11;
 
-const DEFAULT_EXPIRY_SWEEP_INTERVAL_SECONDS = 300;
-const DEFAULT_EXPIRY_SWEEP_BATCH_SIZE = 1_000;
-const DEFAULT_EXPIRY_SWEEP_MAX_BATCHES = 10;
+/**
+ * Settings for the sweep that deletes expired rows. See {@link PostgresStore}.
+ */
+export type PostgresStoreExpirySweepOptions = {
+  /**
+   * The shortest time between two sweeps by one store instance. A finite
+   * number, 0 or more. Default: 300.
+   */
+  intervalSeconds?: number;
+  /** The most rows one batch deletes. A positive integer. Default: 1,000. */
+  batchSize?: number;
+  /** The most batches one sweep runs. A positive integer. Default: 10. */
+  maxBatches?: number;
+};
+
+const DEFAULT_EXPIRY_SWEEP = {
+  intervalSeconds: 300,
+  batchSize: 1_000,
+  maxBatches: 10,
+} as const satisfies Required<PostgresStoreExpirySweepOptions>;
+
+type ExpirySweepSettings = {
+  intervalMs: number;
+  batchSize: number;
+  maxBatches: number;
+};
+
+/** Applies defaults and checks the values. `false` turns the sweep off. */
+function expirySweepSettings(
+  options: false | PostgresStoreExpirySweepOptions = {},
+): ExpirySweepSettings | false {
+  if (options === false) return false;
+  const { intervalSeconds, batchSize, maxBatches } = {
+    ...DEFAULT_EXPIRY_SWEEP,
+    ...options,
+  };
+  if (!Number.isFinite(intervalSeconds) || intervalSeconds < 0) {
+    throw new RangeError(
+      "expirySweep.intervalSeconds must be a finite number, 0 or more",
+    );
+  }
+  for (const [name, value] of [
+    ["batchSize", batchSize],
+    ["maxBatches", maxBatches],
+  ] as const) {
+    if (!Number.isSafeInteger(value) || value < 1) {
+      throw new RangeError(`expirySweep.${name} must be a positive integer`);
+    }
+  }
+  return { intervalMs: intervalSeconds * 1000, batchSize, maxBatches };
+}
 
 /**
  * The SQL predicate that is true when a row has expired. A null `expires_at`
@@ -187,15 +235,18 @@ function varyMatchesParamsSql(
  * `get` and `getMany` never return expired rows, whether or not a sweep has
  * deleted them yet. A sweep deletes expired rows:
  *
- * - Each store instance runs at most one sweep per `expirySweepIntervalSeconds`.
- *   Any `get`, `getMany` or `store` call can start it. The call does not wait
+ * - Each store instance runs at most one sweep per `intervalSeconds`. Any
+ *   `get`, `getMany` or `store` call can start it. The call does not wait
  *   for the sweep. A failed sweep is logged and does not fail the call.
- * - A sweep deletes in batches of `expirySweepBatchSize` rows. When a batch is
- *   full, it runs another, up to `expirySweepMaxBatches` batches per sweep.
+ * - A sweep deletes in batches of `batchSize` rows. When a batch is full, it
+ *   runs another, up to `maxBatches` batches per sweep.
  * - Each batch locks its rows with `FOR UPDATE SKIP LOCKED`, so sweeps from
  *   several processes do not block each other or writers.
  * - A partial index on `expires_at` (where it is not null) keeps each batch
  *   from scanning the whole table.
+ * - The `expirySweep` constructor option holds these settings. `false` turns
+ *   the sweep off; then expired rows stay in the table (reads still skip
+ *   them) until something else deletes them.
  *
  * Expiry only removes rows; it does not change which entries the cache serves.
  * Freshness and `maxStale` decide that.
@@ -232,11 +283,8 @@ export default class PostgresStore<
   private readonly db: Kysely<CacheTables<Spec, Validators, Params>>;
   /** Promise that resolves when the required tables are initialized */
   private ensureInitializedPromise: Promise<void>;
-  private readonly expirySweep: {
-    intervalMs: number;
-    batchSize: number;
-    maxBatches: number;
-  };
+  /** The sweep settings, or `false` when the sweep is off. */
+  private readonly expirySweep: ExpirySweepSettings | false;
   /** When this instance last started a sweep (`performance.now()`). */
   private lastSweepStartedAt = -Infinity;
   /** The sweep in progress, if any. */
@@ -261,13 +309,9 @@ export default class PostgresStore<
    * @param opts.tableName - The name of the table to use
    * @param opts.logger - Optional custom logger to use. Defaults to using
    *  the debug module with the @zingage/cache:postgres-store namespace
-   * @param opts.expirySweepIntervalSeconds - The shortest time between two
-   *  sweeps of expired rows by this instance. Must be finite, so expired
-   *  rows always get deleted. Default: 300.
-   * @param opts.expirySweepBatchSize - The most rows one sweep batch deletes.
-   *  Default: 1,000.
-   * @param opts.expirySweepMaxBatches - The most batches one sweep runs.
-   *  Default: 10.
+   * @param opts.expirySweep - Settings for the sweep of expired rows (see
+   *  {@link PostgresStoreExpirySweepOptions}), or `false` to turn it off.
+   *  Default: the sweep runs with the default settings.
    */
   constructor(
     pool: PostgresPool,
@@ -276,37 +320,10 @@ export default class PostgresStore<
       tableName: string;
       logger?: Logger;
       assumeIsInitialized?: boolean;
-      expirySweepIntervalSeconds?: number;
-      expirySweepBatchSize?: number;
-      expirySweepMaxBatches?: number;
+      expirySweep?: false | PostgresStoreExpirySweepOptions;
     },
   ) {
-    const {
-      expirySweepIntervalSeconds = DEFAULT_EXPIRY_SWEEP_INTERVAL_SECONDS,
-      expirySweepBatchSize = DEFAULT_EXPIRY_SWEEP_BATCH_SIZE,
-      expirySweepMaxBatches = DEFAULT_EXPIRY_SWEEP_MAX_BATCHES,
-    } = opts;
-    if (
-      !Number.isFinite(expirySweepIntervalSeconds) ||
-      expirySweepIntervalSeconds < 0
-    ) {
-      throw new RangeError(
-        "expirySweepIntervalSeconds must be a finite number, 0 or more",
-      );
-    }
-    for (const [name, value] of [
-      ["expirySweepBatchSize", expirySweepBatchSize],
-      ["expirySweepMaxBatches", expirySweepMaxBatches],
-    ] as const) {
-      if (!Number.isSafeInteger(value) || value < 1) {
-        throw new RangeError(`${name} must be a positive integer`);
-      }
-    }
-    this.expirySweep = {
-      intervalMs: expirySweepIntervalSeconds * 1000,
-      batchSize: expirySweepBatchSize,
-      maxBatches: expirySweepMaxBatches,
-    };
+    this.expirySweep = expirySweepSettings(opts.expirySweep);
 
     const unboundLogger =
       opts.logger ?? defaultLoggersByComponent["postgres-store"];
@@ -620,50 +637,54 @@ export default class PostgresStore<
 
   /**
    * Deletes expired rows and resolves with the number deleted. It runs batches
-   * of `expirySweepBatchSize` rows while each batch is full, up to
-   * `expirySweepMaxBatches` batches, so one sweep can leave expired rows
-   * behind for the next. Each batch is its own statement and skips rows that
+   * of `batchSize` rows while each batch is full, up to `maxBatches` batches,
+   * so one sweep can leave expired rows behind for the next. Each batch is its own statement and skips rows that
    * another transaction has locked. Only {@link maybeStartSweep} calls it.
    */
-  private async sweepExpiredEntries(): Promise<number> {
+  private async sweepExpiredEntries({
+    batchSize,
+    maxBatches,
+  }: ExpirySweepSettings): Promise<number> {
     await this.ensureInitializedPromise;
     const table = sql.id(
       this.tableNameData.schemaName,
       this.tableNameData.tableName,
     );
     let deleted = 0;
-    for (let batch = 0; batch < this.expirySweep.maxBatches; batch += 1) {
+    for (let batch = 0; batch < maxBatches; batch += 1) {
       // `expires_at is not null` lets the planner use the partial index.
       const result = await sql`delete from ${table}
         where (resource_id, vary) in (
           select resource_id, vary from ${table}
           where expires_at is not null and expires_at <= now()
-          limit ${this.expirySweep.batchSize}
+          limit ${batchSize}
           for update skip locked
         )`.execute(this.db);
       const count = Number(result.numAffectedRows ?? 0n);
       deleted += count;
-      if (count < this.expirySweep.batchSize) break;
+      if (count < batchSize) break;
     }
     this.logTrace("swept expired entries", { deleted });
     return deleted;
   }
 
   /**
-   * Starts a sweep if this instance has not started one within the sweep
-   * interval and none is running. The caller does not wait for it. A failure
+   * Starts a sweep if the sweep is on, this instance has not started one
+   * within the sweep interval, and none is running. The caller does not wait for it. A failure
    * is logged, not thrown.
    */
   private maybeStartSweep(): void {
+    const settings = this.expirySweep;
     const now = performance.now();
     if (
+      settings === false ||
       this.runningSweep !== undefined ||
-      now - this.lastSweepStartedAt < this.expirySweep.intervalMs
+      now - this.lastSweepStartedAt < settings.intervalMs
     ) {
       return;
     }
     this.lastSweepStartedAt = now;
-    const sweep = this.sweepExpiredEntries().then(
+    const sweep = this.sweepExpiredEntries(settings).then(
       () => undefined,
       (error: unknown) => {
         this.logError("failed to sweep expired entries", error);

@@ -30,13 +30,13 @@ const noParams = {} as unknown as NormalizedParams<Params>;
  * One sweep per hour: the first call starts a sweep and no later call does,
  * within a test.
  */
-const oneSweep = { expirySweepIntervalSeconds: 3600 };
+const oneSweep = { expirySweep: { intervalSeconds: 3600 } };
 
 /**
  * A new sweep on every call, unless one is running. With `sweepNow`, a test
  * can run one sweep and wait for it.
  */
-const sweepOnEveryCall = { expirySweepIntervalSeconds: 0 };
+const sweepOnEveryCall = { expirySweep: { intervalSeconds: 0 } };
 
 /**
  * Starts a sweep through a public call and waits for it. `getMany([])`
@@ -164,12 +164,10 @@ describe(
     it("skips expired rows that no sweep has deleted yet", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore();
+        const store = fixture.createStore({ expirySweep: false });
         await store.store([
           { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
         ]);
-        // The store call ran this hour's sweep, before the row expired.
-        await store[Symbol.asyncDispose]();
         await sleep(500);
 
         assert.deepEqual(await store.get("a", noParams), []);
@@ -177,8 +175,9 @@ describe(
           [],
         ]);
         await store[Symbol.asyncDispose]();
+        // `expirySweep: false` starts no sweep, so the row is still there.
         assert.equal(await fixture.rowCount("a"), 1);
-        assert.equal(fixture.sweepCount(), 1);
+        assert.equal(fixture.sweepCount(), 0);
       } finally {
         await fixture.cleanup();
       }
@@ -215,9 +214,7 @@ describe(
       const fixture = expiryFixture();
       try {
         const store = fixture.createStore({
-          ...sweepOnEveryCall,
-          expirySweepBatchSize: 2,
-          expirySweepMaxBatches: 2,
+          expirySweep: { intervalSeconds: 0, batchSize: 2, maxBatches: 2 },
         });
         await store.store(
           ["a", "b", "c", "d", "e"].map((id) => ({
@@ -245,16 +242,14 @@ describe(
       const fixture = expiryFixture();
       try {
         const first = fixture.createStore({
-          ...sweepOnEveryCall,
-          expirySweepBatchSize: 100,
+          expirySweep: { intervalSeconds: 0, batchSize: 100 },
         });
         // Initialize the table before the second store starts. Concurrent
         // first-time initialization races on CREATE SCHEMA, which is a
         // separate issue.
         await first.get("init", noParams);
         const second = fixture.createStore({
-          ...sweepOnEveryCall,
-          expirySweepBatchSize: 100,
+          expirySweep: { intervalSeconds: 0, batchSize: 100 },
         });
         await first.store(
           Array.from({ length: 1_500 }, (_, index) => ({
@@ -297,7 +292,7 @@ describe(
     it("starts at most one throttled sweep per interval, from get, getMany or store", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const store = fixture.createStore({ expirySweep: { intervalSeconds: 60 } });
         await store.store([
           { entry: makeEntry("a"), maxStoreForSeconds: 60 },
         ]);
@@ -310,7 +305,7 @@ describe(
         assert.equal(fixture.sweepCount(), 1);
 
         // Each instance has its own throttle.
-        const other = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const other = fixture.createStore({ expirySweep: { intervalSeconds: 60 } });
         await other.getMany([]);
         await other[Symbol.asyncDispose]();
         assert.equal(fixture.sweepCount(), 2);
@@ -322,7 +317,7 @@ describe(
     it("starts the next throttled sweep once the interval has passed", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore({ expirySweepIntervalSeconds: 0.2 });
+        const store = fixture.createStore({ expirySweep: { intervalSeconds: 0.2 } });
         await store.store([
           { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
         ]);
@@ -343,7 +338,7 @@ describe(
     it("does not make the call wait for the throttled sweep", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const store = fixture.createStore({ expirySweep: { intervalSeconds: 60 } });
         const release = Promise.withResolvers<void>();
         let sweepStarted = false;
         fixture.hooks.beforeQuery = async (text) => {
@@ -372,7 +367,7 @@ describe(
     it("logs a failed throttled sweep and does not fail the call", async () => {
       const fixture = expiryFixture();
       try {
-        const store = fixture.createStore({ expirySweepIntervalSeconds: 60 });
+        const store = fixture.createStore({ expirySweep: { intervalSeconds: 60 } });
         const failure = new Error("sweep failed");
         fixture.hooks.beforeQuery = (text) => {
           if (isSweepStatement(text)) throw failure;
@@ -509,14 +504,17 @@ describe(
           assumeIsInitialized: true,
           ...opts,
         });
-      assert.throws(() => make({ expirySweepIntervalSeconds: -1 }), RangeError);
-      assert.throws(
-        () => make({ expirySweepIntervalSeconds: Infinity }),
-        RangeError,
-      );
-      assert.throws(() => make({ expirySweepIntervalSeconds: NaN }), RangeError);
-      assert.throws(() => make({ expirySweepBatchSize: 0 }), RangeError);
-      assert.throws(() => make({ expirySweepMaxBatches: 1.5 }), RangeError);
+      for (const expirySweep of [
+        { intervalSeconds: -1 },
+        { intervalSeconds: Infinity },
+        { intervalSeconds: NaN },
+        { batchSize: 0 },
+        { maxBatches: 1.5 },
+      ]) {
+        assert.throws(() => make({ expirySweep }), RangeError);
+      }
+      assert.doesNotThrow(() => make({ expirySweep: false }));
+      assert.doesNotThrow(() => make({ expirySweep: {} }));
       void pool.end();
     });
   },

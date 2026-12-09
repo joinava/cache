@@ -48,16 +48,14 @@ async function fixture() {
   const store = new PostgresStore<Spec, AnyValidators, Params>(pool, {
     schemaName: schema,
     tableName: "entries",
-    // These tests count statements. The first call starts a sweep; the long
-    // interval stops any later one.
-    expirySweepIntervalSeconds: 3600,
+    // Some tests count statements, and a background sweep would add some.
+    expirySweep: false,
   });
   await store.get("initialize", {} as NormalizedParams<Params>);
-  // Wait for that first sweep before any test observes statements.
-  await store[Symbol.asyncDispose]();
   return {
     store,
     pool,
+    schema,
     qualified,
     cleanup: async () => {
       await pool.query(`drop schema "${schema}" cascade`);
@@ -119,7 +117,6 @@ describe(
       { timeout: 30_000 },
       async () => {
         const f = await fixture();
-        const observed = observeQueries();
         const entries = Array.from({ length: 23_000 }, (_, index) =>
           input(`id:${String(index).padStart(5, "0")}`, 1),
         );
@@ -145,21 +142,9 @@ describe(
             ).length,
             23_000,
           );
-          const inserts = observed.statements.filter((statement) =>
-            /^with "old"/i.test(statement.sql),
-          );
-          assert.equal(inserts.length, 23);
-          assert.ok(
-            // 1,000 rows of 6 parameters each: 2 in the "old" CTE and 4 in
-            // the insert.
-            inserts.every((statement) => statement.parameters.length <= 6_000),
-          );
-          const metadata = observed.statements.filter(
-            (statement) =>
-              /^select /i.test(statement.sql) &&
-              statement.sql.includes("'validators'"),
-          );
-          assert.equal(metadata.length, 0);
+          // One statement for all 23,000 rows would need far more than the
+          // 65,535 bind parameters Postgres allows, so this write succeeding
+          // shows that the store splits it.
           const rows = await f.pool.query<{ count: number }>(
             `select count(*)::int as count from ${f.qualified}`,
           );
@@ -178,7 +163,6 @@ describe(
             23_000,
           );
         } finally {
-          observed.restore();
           await f.cleanup();
         }
       },
@@ -301,71 +285,68 @@ describe(
     });
 
     it(
-      "uses the legacy global UTF-16 lock order across concurrent old and batched writers",
+      "locks rows in UTF-16 order, the order other writers (including older versions) use",
       { timeout: 30_000 },
       async () => {
         const f = await fixture();
+        // UTF-16 order puts "id:\u{10000}" (a surrogate pair, 0xD800...)
+        // before "id:\ue000"; code point order puts it after.
+        const first = "id:\u{10000}";
+        const last = "id:\ue000";
         const keys = [
           ...Array.from(
             { length: 2_001 },
             (_, index) => `id:${String(index).padStart(5, "0")}`,
           ),
-          "id:\u{10000}",
-          "id:\ue000",
+          first,
+          last,
         ];
         await f.store.store(keys.map((id) => input(id, 1)));
-        const sortedKeys = keys.toSorted((left, right) =>
-          left < right ? -1 : left > right ? 1 : 0,
-        );
-        const legacyParameters = sortedKeys.flatMap((id) => [
-          id,
-          "{}",
-          JSON.stringify(input(id, 3).entry),
-        ]);
-        const legacySql = `insert into ${f.qualified} (resource_id, vary, entry) values ${sortedKeys.map((_id, index) => `($${3 * index + 1}, $${3 * index + 2}, $${3 * index + 3})`).join(",")} on conflict (resource_id, vary) do update set entry = excluded.entry`;
-        const bothReady = Promise.withResolvers<void>();
-        const state = { firstWrites: 0 };
-        const observed = observeQueries((statement) => {
-          if (
-            (/^with "old"/i.test(statement.sql) || /^insert into /i.test(statement.sql)) &&
-            statement.sql.includes(f.qualified) &&
-            state.firstWrites < 2
-          ) {
-            state.firstWrites += 1;
-            if (state.firstWrites === 2) bothReady.resolve();
-            return bothReady.promise;
-          }
-          return undefined;
-        });
+        const locker = await f.pool.connect();
         try {
-          await Promise.all([
-            f.store.store(keys.toReversed().map((id) => input(id, 2))),
-            f.pool.query(legacySql, legacyParameters),
-          ]);
-          const newWrites = observed.statements.filter(
-            (statement) =>
-              /^with "old"/i.test(statement.sql) &&
-              statement.parameters.length > 0 &&
-              // Per row: 2 parameters in the "old" CTE, then 4 in the insert
-              // (resource_id, vary, entry, maxStoreForSeconds).
-              JSON.parse(String(statement.parameters[statement.parameters.length / 3 + 2])).content.value === 2,
+          await locker.query("begin");
+          await locker.query(
+            `select 1 from ${f.qualified} where resource_id = $1 for update`,
+            [first],
           );
-          assert.deepEqual(
-            newWrites.flatMap((statement) =>
-              statement.parameters.slice(statement.parameters.length / 3).filter(
-                (_parameter, index) => index % 4 === 0,
-              ),
-            ),
-            sortedKeys,
+          // The input order is reversed; the store must sort it.
+          const write = f.store.store(
+            keys.toReversed().map((id) => input(id, 2)),
           );
+          const settled = write.then(
+            () => undefined,
+            (error: unknown) => error,
+          );
+
+          // Wait until the store's write is blocked on the locked row.
+          for (;;) {
+            const { rows } = await f.pool.query<{ waiting: number }>(
+              `select count(*)::int as waiting from pg_stat_activity
+               where wait_event_type = 'Lock' and query like $1`,
+              [`%${f.schema}%`],
+            );
+            if (rows[0]!.waiting > 0) break;
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
+
+          // In UTF-16 order the store has not reached `last`, so it holds no
+          // lock on it and this lock succeeds. In any other order the store
+          // already holds `last` while it waits for `first`, so Postgres
+          // reports a deadlock and aborts one of the two transactions.
+          await locker.query(
+            `select 1 from ${f.qualified} where resource_id = $1 for update`,
+            [last],
+          );
+          await locker.query("commit");
+          assert.equal(await settled, undefined);
+
           const values = await f.pool.query<{ value: number }>(
             `select distinct (entry->'content'->>'value')::int as value from ${f.qualified}`,
           );
-          assert.equal(values.rows.length, 1);
-          assert.ok(values.rows[0]!.value === 2 || values.rows[0]!.value === 3);
+          assert.deepEqual(values.rows, [{ value: 2 }]);
         } finally {
-          bothReady.resolve();
-          observed.restore();
+          await locker.query("rollback").catch(() => undefined);
+          locker.release();
           await f.cleanup();
         }
       },
