@@ -866,7 +866,7 @@ export default class PostgresStore<
     // missing; the second one's ALTER TABLE then waits for the first one's
     // concurrent index build, while that build waits for the second one's
     // transaction: a deadlock.
-    await sql`select pg_advisory_xact_lock(hashtext(${`@zingage/cache:init:${this.regclassName(this.tableNameData.tableName)}`}))`.execute(
+    await sql`select pg_advisory_xact_lock(hashtext(${"@zingage/cache:init:"} || ${this.qualifiedNameSql(this.tableNameData.tableName)}))`.execute(
       tx,
     );
     await tx.schema
@@ -955,10 +955,19 @@ export default class PostgresStore<
     return `${this.tableNameData.tableName}_expires_at_idx`;
   }
 
-  /** A quoted `"schema"."name"` string for `to_regclass`. */
-  private regclassName(name: string): string {
-    const quote = (part: string) => `"${part.replaceAll('"', '""')}"`;
-    return `${quote(this.tableNameData.schemaName)}.${quote(name)}`;
+  /**
+   * The SQL text `"schema"."name"` for a relation in the store's schema.
+   * Postgres quotes both parts (`format('%I')`), and both are bound
+   * parameters. We can't use `sql.id` here: it makes an identifier, but
+   * `to_regclass` takes text.
+   */
+  private qualifiedNameSql(name: string): RawBuilder<string> {
+    return sql<string>`format('%I.%I', ${this.tableNameData.schemaName}::text, ${name}::text)`;
+  }
+
+  /** The relation's oid, or null when it does not exist. */
+  private regclassSql(name: string): RawBuilder<unknown> {
+    return sql`to_regclass(${this.qualifiedNameSql(name)})`;
   }
 
   /** Whether a table or index with this name exists in the store's schema. */
@@ -966,7 +975,7 @@ export default class PostgresStore<
     db: Kysely<CacheTables<Spec, Validators, Params>>,
     name: string,
   ): Promise<boolean> {
-    const { rows } = await sql<{ exists: boolean }>`select to_regclass(${this.regclassName(name)}) is not null as exists`.execute(db);
+    const { rows } = await sql<{ exists: boolean }>`select ${this.regclassSql(name)} is not null as exists`.execute(db);
     return rows[0]!.exists;
   }
 
@@ -976,7 +985,7 @@ export default class PostgresStore<
   ): Promise<"missing" | "invalid" | "valid"> {
     const { rows } = await sql<{ indisvalid: boolean }>`
       select indisvalid from pg_index
-      where indexrelid = to_regclass(${this.regclassName(this.expiresAtIndexName)})
+      where indexrelid = ${this.regclassSql(this.expiresAtIndexName)}
     `.execute(db);
     if (rows.length === 0) return "missing";
     return rows[0]!.indisvalid ? "valid" : "invalid";
@@ -1002,9 +1011,9 @@ export default class PostgresStore<
       // Advisory locks belong to a connection, so hold one connection for
       // the lock, the build and the unlock.
       await this.db.connection().execute(async (conn) => {
-        const lockKey = `@zingage/cache:expires_at_idx:${this.regclassName(index)}`;
+        const lockKey = sql`hashtext(${"@zingage/cache:expires_at_idx:"} || ${this.qualifiedNameSql(index)})`;
         const { rows } = await sql<{ locked: boolean }>`
-          select pg_try_advisory_lock(hashtext(${lockKey})) as locked
+          select pg_try_advisory_lock(${lockKey}) as locked
         `.execute(conn);
         if (!rows[0]!.locked) {
           this.logInfo("another process is building the expires_at index", {
@@ -1018,7 +1027,7 @@ export default class PostgresStore<
           if (state === "invalid") {
             const { rows: building } = await sql`
               select 1 from pg_stat_progress_create_index
-              where relid = to_regclass(${this.regclassName(this.tableNameData.tableName)})
+              where relid = ${this.regclassSql(this.tableNameData.tableName)}
             `.execute(conn);
             if (building.length > 0) {
               this.logInfo("an expires_at index build is already running", {
@@ -1040,7 +1049,7 @@ export default class PostgresStore<
             where expires_at is not null`.execute(conn);
           this.logInfo("built expires_at index", { index });
         } finally {
-          await sql`select pg_advisory_unlock(hashtext(${lockKey}))`.execute(
+          await sql`select pg_advisory_unlock(${lockKey})`.execute(
             conn,
           );
         }
