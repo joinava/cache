@@ -52,6 +52,7 @@ async function getManyStatements(ids: readonly string[]) {
     await store.store(
       ids.map((id) => ({ entry: makeEntry(id), maxStoreForSeconds: 60 })),
     );
+    await fixture.settle();
 
     const before = statements().length;
     const results = await store.getMany(
@@ -81,6 +82,7 @@ describe(
           ),
         );
         assert.notEqual(first.queryMock, second.queryMock);
+        await Promise.all([first.settle(), second.settle()]);
         first.queryMock.mock.resetCalls();
         second.queryMock.mock.resetCalls();
         await first.postgresStore.getMany([{ id: "a", params: noParams }]);
@@ -113,6 +115,7 @@ describe(
         const second = await fixture.postgres.connect();
         try {
           assert.notEqual(first, second);
+          await fixture.settle();
           const before = fixture.queryMock.mock.callCount();
           const results = await Promise.all([
             first.query("select $1::text as value", ["first"]),
@@ -218,6 +221,7 @@ describe(
             },
           ].map((entry) => ({ entry, maxStoreForSeconds: 60 })),
         );
+        await fixture.settle();
         const before = statements().length;
         const results = await store.getMany([
           {
@@ -366,6 +370,7 @@ describe(
       try {
         const store = fixture.postgresStore;
         await store.store([{ entry: makeEntry("a"), maxStoreForSeconds: 60 }]);
+        await fixture.settle();
         // Abort at the query boundary, before getMany receives its result.
         fixture.queryMock.mock.mockImplementationOnce((async () => {
           controller.abort(reason);

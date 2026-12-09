@@ -203,15 +203,17 @@ export function postgresStoreFixture() {
     >(postgres, {
       schemaName,
       tableName,
-      // Tests count statements. A background sweep could add one, so turn
-      // it off here; PostgresStore.expiry.test.ts covers it.
-      expirySweepIntervalSeconds: Infinity,
+      // The first call starts a sweep. A long interval stops any later one,
+      // so after `settle()` no sweep statement can reach `queryMock`.
+      expirySweepIntervalSeconds: 3600,
     });
 
     return {
       postgres,
       postgresStore,
       queryMock,
+      /** Waits for the store's background work, such as its first sweep. */
+      settle: async () => postgresStore[Symbol.asyncDispose](),
       async cleanup() {
         // eslint-disable-next-line no-console
         console.log("Cleaning up postgres store");

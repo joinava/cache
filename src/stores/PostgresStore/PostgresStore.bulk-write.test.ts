@@ -48,10 +48,13 @@ async function fixture() {
   const store = new PostgresStore<Spec, AnyValidators, Params>(pool, {
     schemaName: schema,
     tableName: "entries",
-    // These tests count statements. A background sweep could add one.
-    expirySweepIntervalSeconds: Infinity,
+    // These tests count statements. The first call starts a sweep; the long
+    // interval stops any later one.
+    expirySweepIntervalSeconds: 3600,
   });
   await store.get("initialize", {} as NormalizedParams<Params>);
+  // Wait for that first sweep before any test observes statements.
+  await store[Symbol.asyncDispose]();
   return {
     store,
     pool,

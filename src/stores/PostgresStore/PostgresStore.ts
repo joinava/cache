@@ -196,8 +196,6 @@ function varyMatchesParamsSql(
  *   several processes do not block each other or writers.
  * - A partial index on `expires_at` (where it is not null) keeps each batch
  *   from scanning the whole table.
- * - {@link PostgresStore.sweepExpiredEntries} runs a sweep now, without the
- *   throttle.
  *
  * Expiry only removes rows; it does not change which entries the cache serves.
  * Freshness and `maxStale` decide that.
@@ -239,13 +237,13 @@ export default class PostgresStore<
     batchSize: number;
     maxBatches: number;
   };
-  /** When this instance last started a throttled sweep (`performance.now()`). */
+  /** When this instance last started a sweep (`performance.now()`). */
   private lastSweepStartedAt = -Infinity;
-  /** The throttled sweep in progress, if any. */
+  /** The sweep in progress, if any. */
   private runningSweep: Promise<void> | undefined;
   /**
-   * Background work that no caller waits for: the throttled sweep and the
-   * index build for existing tables. `[Symbol.asyncDispose]` waits for it.
+   * Background work that no caller waits for: the sweep and the index build
+   * for existing tables. `[Symbol.asyncDispose]` waits for it.
    */
   private readonly backgroundTasks = new Set<Promise<void>>();
 
@@ -264,8 +262,8 @@ export default class PostgresStore<
    * @param opts.logger - Optional custom logger to use. Defaults to using
    *  the debug module with the @zingage/cache:postgres-store namespace
    * @param opts.expirySweepIntervalSeconds - The shortest time between two
-   *  throttled sweeps of expired rows by this instance. Default: 300. Pass
-   *  `Infinity` to turn the throttled sweep off.
+   *  sweeps of expired rows by this instance. Must be finite, so expired
+   *  rows always get deleted. Default: 300.
    * @param opts.expirySweepBatchSize - The most rows one sweep batch deletes.
    *  Default: 1,000.
    * @param opts.expirySweepMaxBatches - The most batches one sweep runs.
@@ -288,8 +286,13 @@ export default class PostgresStore<
       expirySweepBatchSize = DEFAULT_EXPIRY_SWEEP_BATCH_SIZE,
       expirySweepMaxBatches = DEFAULT_EXPIRY_SWEEP_MAX_BATCHES,
     } = opts;
-    if (!(expirySweepIntervalSeconds >= 0)) {
-      throw new RangeError("expirySweepIntervalSeconds must be 0 or more");
+    if (
+      !Number.isFinite(expirySweepIntervalSeconds) ||
+      expirySweepIntervalSeconds < 0
+    ) {
+      throw new RangeError(
+        "expirySweepIntervalSeconds must be a finite number, 0 or more",
+      );
     }
     for (const [name, value] of [
       ["expirySweepBatchSize", expirySweepBatchSize],
@@ -616,14 +619,13 @@ export default class PostgresStore<
   }
 
   /**
-   * Deletes expired rows now, without the throttle, and resolves with the
-   * number of rows deleted. It runs batches of `expirySweepBatchSize` rows
-   * while each batch is full, up to `expirySweepMaxBatches` batches, so a call
-   * can leave expired rows behind. Each batch is its own statement and skips
-   * rows that another transaction has locked. Unlike the throttled sweep, this
-   * method rejects when a batch fails.
+   * Deletes expired rows and resolves with the number deleted. It runs batches
+   * of `expirySweepBatchSize` rows while each batch is full, up to
+   * `expirySweepMaxBatches` batches, so one sweep can leave expired rows
+   * behind for the next. Each batch is its own statement and skips rows that
+   * another transaction has locked. Only {@link maybeStartSweep} calls it.
    */
-  async sweepExpiredEntries(): Promise<number> {
+  private async sweepExpiredEntries(): Promise<number> {
     await this.ensureInitializedPromise;
     const table = sql.id(
       this.tableNameData.schemaName,
@@ -655,7 +657,6 @@ export default class PostgresStore<
   private maybeStartSweep(): void {
     const now = performance.now();
     if (
-      this.expirySweep.intervalMs === Infinity ||
       this.runningSweep !== undefined ||
       now - this.lastSweepStartedAt < this.expirySweep.intervalMs
     ) {
