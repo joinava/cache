@@ -26,6 +26,52 @@ const cacheOptions = {
   },
 };
 
+it("caps stale reuse by ID for direct and batch reads without granting it", async () => {
+  const store = new MemoryStore<CacheSpec<string, JSON>>();
+  const cache = new Cache({
+    store,
+    ...cacheOptions,
+    staleCeiling: (id) => (id === "capped" ? 30 : undefined),
+  });
+  try {
+    await cache.store(
+      ["capped", "uncapped"].map((id) => ({
+        id,
+        content: id,
+        initialAge: 60,
+        directives: { freshUntilAge: 10 },
+      })),
+    );
+
+    const request = (id: string) => ({
+      id,
+      params: {},
+      directives: {
+        maxStale: {
+          withoutRevalidation: 120,
+          whileRevalidate: 120,
+          ifError: 120,
+        },
+      },
+    });
+    const [capped, uncapped, omitted] = await cache.getMany([
+      request("capped"),
+      request("uncapped"),
+      { id: "capped", params: {}, directives: {} },
+    ]);
+    expect(capped.usable).to.equal(undefined);
+    expect(capped.usableWhileRevalidate).to.equal(undefined);
+    expect(capped.usableIfError).to.equal(undefined);
+    expect(uncapped.usable?.content).to.equal("uncapped");
+    expect(omitted.usable).to.equal(undefined);
+    expect(omitted.usableIfError).to.equal(undefined);
+    expect(await cache.get(request("capped"))).to.deep.equal(capped);
+    expect(await cache.get(request("uncapped"))).to.deep.equal(uncapped);
+  } finally {
+    await cache.close();
+  }
+});
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 describe("Cache", { concurrency: true }, () => {
   let memoryStore: MemoryStore<CacheSpec<string, JSON>, any, any>,
