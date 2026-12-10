@@ -1259,6 +1259,46 @@ describe("wrapProducer", () => {
       assert.equal(produce.mock.callCount(), 1);
     });
 
+    it("does not serve pending stale data past the resource ceiling", async () => {
+      const cache = new Cache({
+        store,
+        ...testCacheOptions,
+        staleCeiling: (id) => (id === "x" ? 5 : undefined),
+      });
+      const produce = mock.fn(async () => ({
+        content: "fresh",
+        initialAge: 0,
+        directives: { freshUntilAge: 100 },
+      }));
+      produce.mock.mockImplementationOnce(async () => ({
+        content: "pending-stale",
+        initialAge: 10,
+        directives: { freshUntilAge: 1 },
+      }));
+      const wrapped = wrapProducer({ cache }, produce);
+      try {
+        const first = await wrapped({ id: "x" });
+        assert.equal(first.content, "pending-stale");
+        assert.equal(store.gates.length, 1);
+
+        const second = await wrapped({
+          id: "x",
+          directives: {
+            maxStale: {
+              withoutRevalidation: 60,
+              whileRevalidate: 60,
+              ifError: 60,
+            },
+          },
+        });
+        assert.equal(second.content, "fresh");
+        assert.equal(produce.mock.callCount(), 2);
+      } finally {
+        store.releaseAll();
+        await cache.close();
+      }
+    });
+
     it("pending selection uses the same equal-date tie rule as Cache.get", async () => {
       const date = new Date();
       const produce = mock.fn(

@@ -210,6 +210,12 @@ export type CacheOptions<
    * false to use individual store.get calls. Failures affect the whole batch.
    */
   batchReads?: ReadBatchOptions | false;
+  /**
+   * Caps all three stale windows, in seconds, for the requested resource ID.
+   * Return undefined to leave that resource uncapped. This option does not
+   * grant stale reuse or change freshness, validators, or store retention.
+   */
+  staleCeiling?: (id: string) => number | undefined;
 };
 
 /**
@@ -256,6 +262,12 @@ export default class Cache<
   readonly #onGetAfterClose: "throw" | "act-empty";
   readonly #onStoreAfterClose: "throw" | "no-op";
   readonly #resourceTypeEntries: ResourceTypesEntries<RT>;
+  readonly #staleCeiling: CacheOptions<
+    RT,
+    Validators,
+    Params,
+    StoreSupportedTypes
+  >["staleCeiling"];
 
   /**
    * Names this cache instance (≈ the backing table) in every diagnostics
@@ -301,11 +313,23 @@ export default class Cache<
     this.name = options.name;
     this.resourceTypes = options.resourceTypes;
     this.#resourceTypeEntries = resourceTypesEntries(options.resourceTypes);
+    this.#staleCeiling = options.staleCeiling;
     this.normalizeParamName = options.normalizeParamName ?? ((it) => it);
     this.normalizeParamValue =
       options.normalizeParamValue ??
       (<K extends keyof Params>(_name: K, v: AnyParamValue) =>
         v as Params[K] & AnyParamValue);
+  }
+
+  /** @internal */
+  staleCeilingFor(id: string): number | undefined {
+    const ceiling = this.#staleCeiling?.(id);
+    if (ceiling !== undefined && !(Number.isFinite(ceiling) && ceiling >= 0)) {
+      throw new RangeError(
+        "staleCeiling must return a finite nonnegative number or undefined",
+      );
+    }
+    return ceiling;
   }
 
   // Create this as an instance member to get `this` binding
@@ -517,7 +541,7 @@ export default class Cache<
       >[],
       directives,
       now,
-      { requestIndex: 0 },
+      { requestIndex: 0, id },
     );
 
     publishCacheRead({
@@ -672,7 +696,7 @@ export default class Cache<
         >[],
         req.directives,
         now,
-        { requestIndex: i },
+        { requestIndex: i, id: req.id },
       );
       publishRead(i, outcome);
       return result;
@@ -866,7 +890,7 @@ export default class Cache<
     entries: readonly Entry<SpecForId<SpecOf<RT>, Id>, Validators, Params>[],
     directives: ReadonlyDeep<ConsumerDirectives>,
     now: Date,
-    context: { requestIndex: number },
+    context: { requestIndex: number; id: string },
   ): {
     result: CacheLookupResult<SpecForId<SpecOf<RT>, Id>, Validators, Params>;
     outcome: CacheReadOutcome;
@@ -875,6 +899,7 @@ export default class Cache<
       entries,
       directives,
       now,
+      this.staleCeilingFor(context.id),
     );
     this.#logger("trace", "classified stored entries for request", {
       requestIndex: context.requestIndex,

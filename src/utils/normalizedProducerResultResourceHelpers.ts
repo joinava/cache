@@ -155,6 +155,7 @@ export function classify(
   entry: AnyNormalizedProducerResultResource,
   consumerDirs: ReadonlyDeep<ConsumerDirectives>,
   at: Date,
+  staleCeiling = Infinity,
 ) {
   const producerDirs = entry.directives;
 
@@ -227,6 +228,7 @@ export function classify(
         }));
 
   const staleness = ageAtDate - effectiveFreshUntilAge;
+  if (staleness >= staleCeiling) return EntryClassification.Unusable;
 
   // Use maxStale value that are the minimums of the consumer and producer's
   // respective maxStale entries, to make sure we're satisfying both parties'
