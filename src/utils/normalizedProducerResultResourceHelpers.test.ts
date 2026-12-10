@@ -256,13 +256,36 @@ describe("NormalizedProducerResultResourceHelpers", () => {
             // or Unusable, depending on normalized maxStale.
             // We ignore producer's maxStale.withoutRevalidation, since consumer won't accept those.
             expect(res).to.eq(
-              staleBy <= maxStale.whileRevalidate
+              staleBy < maxStale.whileRevalidate
                 ? sut.EntryClassification.UsableWhileRevalidate
-                : staleBy <= maxStale.ifError
+                : staleBy < maxStale.ifError
                   ? sut.EntryClassification.UsableIfError
                   : sut.EntryClassification.Unusable,
             );
           }),
+        );
+      });
+
+      it("ends each stale window at its exact limit", () => {
+        const at = new Date("January 2, 2019 00:00 UTC");
+        const entry = dummyEntryData(
+          {
+            freshUntilAge: 1,
+            maxStale: { withoutRevalidation: 0, whileRevalidate: 2, ifError: 4 },
+          },
+          0,
+          {},
+          at,
+        );
+
+        expect(sut.classify(entry, {}, new Date(at.valueOf() + 2_999))).to.eq(
+          sut.EntryClassification.UsableWhileRevalidate,
+        );
+        expect(sut.classify(entry, {}, new Date(at.valueOf() + 3_000))).to.eq(
+          sut.EntryClassification.UsableIfError,
+        );
+        expect(sut.classify(entry, {}, new Date(at.valueOf() + 5_000))).to.eq(
+          sut.EntryClassification.Unusable,
         );
       });
     });
