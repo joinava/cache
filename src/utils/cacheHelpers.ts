@@ -129,9 +129,10 @@ export function classifyCacheEntries<
   entries: readonly Entry<Spec, Validators, Params>[],
   directives: ReadonlyDeep<ConsumerDirectives>,
   now: Date,
+  staleCeiling?: number,
 ) {
   const classifiedEntries = groupBy(entries, (entry) =>
-    classify(entry, directives, now),
+    classify(entry, directives, now, staleCeiling),
   );
   return {
     ...selectCacheLookup({

@@ -836,6 +836,7 @@ export default function wrapProducer<
         entries.map(({ entry }) => entry),
         directives,
         new Date(),
+        cache.staleCeilingFor(id),
       ).result;
     };
     const storePromisesForEntry = (entry: LooseEntry): Promise<void>[] => {
