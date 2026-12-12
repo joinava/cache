@@ -1,4 +1,10 @@
-import type { OnStore } from "./wrapProducer.js";
+import type {
+  MaybeOnlyIfCachedCallOptions,
+  OnlyIfCachedCallOptions,
+  OnlyIfCachedOffCallOptions,
+  ProducerAllowedCallOptions,
+  WrappedCallOptions,
+} from "./wrapProducer.js";
 import pLimit from "p-limit";
 import type { ReadonlyDeep } from "type-fest";
 
@@ -343,16 +349,24 @@ type WrappedHashedInputProducer<
   MintedId,
   Validators extends AnyValidators,
   Params extends AnyParams,
-> = (
-  input: Input,
-  options?: { directives?: ConsumerDirectives; signal?: AbortSignal; onStore?: OnStore },
-) => Promise<
-  Entry<
-    SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
-    Validators,
-    Params
-  >
->;
+> = {
+  (
+    input: Input,
+    options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+  ): Promise<HashedInputEntry<RT, MintedId, Validators, Params> | undefined>;
+  (
+    input: Input,
+    options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+  ): Promise<HashedInputEntry<RT, MintedId, Validators, Params>>;
+  (
+    input: Input,
+    options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+  ): Promise<HashedInputEntry<RT, MintedId, Validators, Params> | undefined>;
+  (
+    input: Input,
+    options?: HashedInputCallOptions<ProducerAllowedCallOptions>,
+  ): Promise<HashedInputEntry<RT, MintedId, Validators, Params>>;
+};
 
 /** The bulk analogue of {@link WrappedHashedInputProducer}. */
 type WrappedBulkHashedInputProducer<
@@ -362,18 +376,57 @@ type WrappedBulkHashedInputProducer<
   Validators extends AnyValidators,
   Params extends AnyParams,
   ErrorType extends Error,
-> = (
-  inputs: readonly Input[],
-  options?: { directives?: ConsumerDirectives; signal?: AbortSignal; onStore?: OnStore },
-) => Promise<
+> = {
   (
-    | Entry<
-        SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
-        Validators,
-        Params
-      >
-    | ErrorType
-  )[]
+    inputs: readonly Input[],
+    options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+  ): Promise<
+    (
+      | HashedInputEntry<RT, MintedId, Validators, Params>
+      | ErrorType
+      | undefined
+    )[]
+  >;
+  (
+    inputs: readonly Input[],
+    options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+  ): Promise<
+    (HashedInputEntry<RT, MintedId, Validators, Params> | ErrorType)[]
+  >;
+  (
+    inputs: readonly Input[],
+    options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+  ): Promise<
+    (
+      | HashedInputEntry<RT, MintedId, Validators, Params>
+      | ErrorType
+      | undefined
+    )[]
+  >;
+  (
+    inputs: readonly Input[],
+    options?: HashedInputCallOptions<ProducerAllowedCallOptions>,
+  ): Promise<
+    (HashedInputEntry<RT, MintedId, Validators, Params> | ErrorType)[]
+  >;
+};
+
+/**
+ * A hashed-input wrapper's per-call options: the underlying wrapper's, plus
+ * call-level `directives` (an input carries none of its own).
+ */
+type HashedInputCallOptions<Base> = Base & { directives?: ConsumerDirectives };
+
+/** The entry a hashed-input wrapper returns for one input. */
+type HashedInputEntry<
+  RT extends ResourceTypes,
+  MintedId,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+> = Entry<
+  SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
+  Validators,
+  Params
 >;
 
 /**
@@ -647,7 +700,7 @@ export function wrapHashedInputProducer(
 
   return async (
     input: never,
-    callOptions?: { directives?: ConsumerDirectives; signal?: AbortSignal; onStore?: OnStore },
+    callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
     const signal = callOptions?.signal;
     signal?.throwIfAborted();
@@ -834,7 +887,7 @@ export function wrapBulkHashedInputProducer(
 
   return async (
     inputs: readonly never[],
-    callOptions?: { directives?: ConsumerDirectives; signal?: AbortSignal; onStore?: OnStore },
+    callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
     const signal = callOptions?.signal;
     signal?.throwIfAborted();

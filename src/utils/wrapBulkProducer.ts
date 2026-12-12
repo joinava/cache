@@ -49,7 +49,11 @@ import {
   type LooseAnswerFor,
   type LooseResultFor,
   type WrapProducerOptions,
-  type OnStore,
+  type WrappedCallOptions,
+  type MaybeOnlyIfCachedCallOptions,
+  type OnlyIfCachedCallOptions,
+  type OnlyIfCachedOffCallOptions,
+  type ProducerAllowedCallOptions,
   notifyStore,
 } from "./wrapProducer.js";
 
@@ -83,25 +87,17 @@ export type LooseBulkProducer<
 ) => Promise<(LooseAnswerFor<RT, Validators, Params, ErrorType> | ErrorType)[]>;
 
 /**
- * What {@link wrapBulkProducer} returns. Named because it is spelled both in the
- * signature and in the closing cast, far enough apart to drift, and the cast is
- * the only thing that would notice them disagreeing.
+ * One wrapped-bulk result per request, positionally. `Miss` is `undefined`
+ * for the overloads whose caller may have passed `onlyIfCached`, else `never`.
  */
-type WrappedBulkProducerFn<
+type BulkResults<
   RT extends ResourceTypes,
-  Covered extends ResourceTypeName<RT>,
   Validators extends AnyValidators,
   Params extends AnyParams,
   ErrorType extends Error,
-> = <
-  const Reqs extends readonly PartialReadonlyConsumerRequest<
-    Params,
-    IdOfResourceType<RT[Covered]>
-  >[],
->(
-  reqs: Reqs,
-  options?: { signal?: AbortSignal; onStore?: OnStore },
-) => Promise<{
+  Reqs extends readonly { readonly id: string }[],
+  Miss extends undefined,
+> = {
   -readonly [K in keyof Reqs]:
     | EntryForId<
         SpecOf<RT>,
@@ -109,8 +105,63 @@ type WrappedBulkProducerFn<
         Params,
         Extract<Reqs[K]["id"], SpecOf<RT>["id"]>
       >
-    | ErrorType;
-}>;
+    | ErrorType
+    | Miss;
+};
+
+/**
+ * What {@link wrapBulkProducer} returns. Named because it is spelled both in the
+ * signature and in the closing cast, far enough apart to drift, and the cast is
+ * the only thing that would notice them disagreeing.
+ *
+ * Overloaded on `onlyIfCached`, like `wrapProducer`'s result: an element is
+ * `undefined` exactly when that option was passed and nothing usable was
+ * cached for that element.
+ */
+type WrappedBulkProducerFn<
+  RT extends ResourceTypes,
+  Covered extends ResourceTypeName<RT>,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error,
+> = {
+  <
+    const Reqs extends readonly PartialReadonlyConsumerRequest<
+      Params,
+      IdOfResourceType<RT[Covered]>
+    >[],
+  >(
+    reqs: Reqs,
+    options: OnlyIfCachedCallOptions,
+  ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, undefined>>;
+  <
+    const Reqs extends readonly PartialReadonlyConsumerRequest<
+      Params,
+      IdOfResourceType<RT[Covered]>
+    >[],
+  >(
+    reqs: Reqs,
+    options: OnlyIfCachedOffCallOptions,
+  ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, never>>;
+  <
+    const Reqs extends readonly PartialReadonlyConsumerRequest<
+      Params,
+      IdOfResourceType<RT[Covered]>
+    >[],
+  >(
+    reqs: Reqs,
+    options: MaybeOnlyIfCachedCallOptions,
+  ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, undefined>>;
+  <
+    const Reqs extends readonly PartialReadonlyConsumerRequest<
+      Params,
+      IdOfResourceType<RT[Covered]>
+    >[],
+  >(
+    reqs: Reqs,
+    options?: ProducerAllowedCallOptions,
+  ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, never>>;
+};
 
 /**
  * Fundamentally, this function takes a bulk producer that returns values for
@@ -144,6 +195,13 @@ type WrappedBulkProducerFn<
  * (including bypass requests, which skip the read), and once (in the
  * background) for requests that had usableWhileRevalidate results and need to
  * be revalidated in the background.
+ *
+ * The `onlyIfCached` call option (see `OnlyIfCached` in wrapProducer.ts)
+ * applies to every element of the call: each element is answered only from
+ * the cache, and is `undefined` where nothing usable was cached. Elements with
+ * bypass directives miss without being read. Unlike `wrapProducer`, this
+ * wrapper has no overlay of
+ * in-flight writes, so "the cache" here means the store alone.
  *
  * Note that any supplemental resources returned by a producer will be
  * cached but not returned to the caller.
@@ -380,9 +438,10 @@ export function wrapBulkProducer<
 
   const wrappedBulkProducer = async function (
     reqs: readonly PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>[],
-    callOptions?: { signal?: AbortSignal; onStore?: OnStore },
-  ): Promise<(LooseEntry | ErrorType)[]> {
+    callOptions?: WrappedCallOptions,
+  ): Promise<(LooseEntry | ErrorType | undefined)[]> {
     const signal = callOptions?.signal;
+    const onlyIfCached = callOptions?.onlyIfCached || undefined;
 
     if (reqs.length === 0) {
       notifyStore([], callOptions?.onStore);
@@ -489,11 +548,16 @@ export function wrapBulkProducer<
     }
 
     // Separate bypass requests (which skip the cache read entirely; see
-    // wrapProducer's docs) from the rest.
+    // wrapProducer's docs) from the rest. Under onlyIfCached, only the producer
+    // could satisfy them, so they skip the producer too and settle as misses
+    // with the read's other misses.
     const [bypassItems, readItems] = partition(
       items,
       (item) => item.directivesImpliedBypass,
     );
+    const [producerBypassItems, missingBypassItems] = onlyIfCached
+      ? [[], bypassItems]
+      : [bypassItems, []];
 
     logTrace(`separated bypass and cache-eligible requests`, {
       totalRequests: reqs.length,
@@ -605,7 +669,7 @@ export function wrapBulkProducer<
     // with the cache read below): their directives guarantee producer
     // contact, so there's nothing to read first.
     const bypassGroups = attachGroups(
-      bypassItems.map((item) => ({ item })),
+      producerBypassItems.map((item) => ({ item })),
       "bypass",
     );
     // Insurance against unhandled rejections if this call throws before
@@ -613,12 +677,13 @@ export function wrapBulkProducer<
     // rejection here doesn't consume it for the real await.
     bypassGroups.forEach((group) => void group.handled.catch(() => {}));
 
-    // Everything this call could still deliver: the cache-read cohort, plus the
-    // bypass elements whose in-flight invocation this call will no longer wait
-    // for.
+    // Everything this call could still deliver: the cache-read cohort, the
+    // onlyIfCached bypass elements awaiting their miss, plus the bypass
+    // elements whose in-flight invocation this call will no longer wait for.
     const throwAbortedForAllPending = (): never =>
       throwAborted([
         ...readItems.map((item) => ({ item, rode: false })),
+        ...missingBypassItems.map((item) => ({ item, rode: false })),
         ...bypassGroups.flatMap((group) =>
           group.items.map((item) => ({ item, rode: group.rode })),
         ),
@@ -639,6 +704,14 @@ export function wrapBulkProducer<
               // haven't arrived, and this call won't deliver them.
               if (signal?.aborted) {
                 throwAbortedForAllPending();
+              }
+
+              // Under onlyIfCached, the producer fallback is off limits, and
+              // misses would misreport the outage. No element reached a
+              // disposition, so no fetch messages; and there are no bypass
+              // groups to suppress, since onlyIfCached attaches none.
+              if (onlyIfCached) {
+                throw e;
               }
 
               switch (onCacheReadFailure) {
@@ -680,7 +753,9 @@ export function wrapBulkProducer<
     // `item.index`, so there is no identity map to keep consistent. Sparse by
     // design until every item has settled.
     // oxlint-disable-next-line unicorn/no-new-array -- intentional sparse preallocation; filled by index below
-    const orderedResults: (LooseEntry | ErrorType)[] = new Array(items.length);
+    const orderedResults: (LooseEntry | ErrorType | undefined)[] = new Array(
+      items.length,
+    );
 
     // Cache-served dispositions are final the moment the read resolves, so they
     // settle immediately (matching wrapProducer, where each such request
@@ -701,24 +776,48 @@ export function wrapBulkProducer<
       });
 
     settleFromCache("usable", "served-from-cache");
-    const revalidateItems = settleFromCache(
-      "usableWhileRevalidate",
-      "served-stale-while-revalidating",
-    );
+    const serveWhileRevalidate =
+      onlyIfCached?.onUsableWhileRevalidate !== "treat-as-miss";
+    const revalidateItems = serveWhileRevalidate
+      ? settleFromCache(
+          "usableWhileRevalidate",
+          "served-stale-while-revalidating",
+        )
+      : [];
 
-    // Call the producers immediately for requests that can't be satisfied
-    // directly from cache.
+    // The requests that can't be satisfied directly from cache.
     const itemsNeedingProducerNow = itemsWithCacheResults.filter(
-      ([, res]) => !(res.usable ?? res.usableWhileRevalidate),
+      ([, res]) =>
+        !(res.usable ?? (serveWhileRevalidate && res.usableWhileRevalidate)),
     );
 
-    const missGroups = attachGroups(
-      itemsNeedingProducerNow.map(([item, res]) => ({
-        item,
-        usableIfError: res.usableIfError,
-      })),
-      "miss",
-    );
+    // Under onlyIfCached, those settle as misses instead of reaching the
+    // producer, as do the bypass elements. `usableIfError` is deliberately not
+    // served: with no producer call there is no error to fall back from. Each
+    // slot is assigned explicitly, so the returned array has no holes.
+    if (onlyIfCached) {
+      [
+        ...itemsNeedingProducerNow.map(([item]) => item),
+        ...missingBypassItems,
+      ].forEach((item) => {
+        item.settleFetchOnce(false, {
+          disposition: "missed-on-only-if-cached",
+          directivesImpliedBypass: item.directivesImpliedBypass,
+        });
+        orderedResults[item.index] = undefined;
+      });
+    }
+
+    // Call the producers immediately for the rest.
+    const missGroups = onlyIfCached
+      ? []
+      : attachGroups(
+          itemsNeedingProducerNow.map(([item, res]) => ({
+            item,
+            usableIfError: res.usableIfError,
+          })),
+          "miss",
+        );
 
     // Start background refreshes but don't await them; swallow any errors
     // rather than crashing. No signal here since this is fire-and-forget

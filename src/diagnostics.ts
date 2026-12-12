@@ -212,8 +212,9 @@ export function publishCacheRead(message: CacheReadMessage): void {
  * producer function (per request element, for the bulk wrappers), at
  * settlement, reporting how the logical request was answered.
  *
- * Sole exception: a cache-read failure under `onCacheReadFailure: "throw"`
- * rethrows before any disposition exists and emits nothing.
+ * Sole exception: a cache-read failure that the wrapper rethrows (under
+ * `onCacheReadFailure: "throw"`, or on an `onlyIfCached` call) rethrows before
+ * any disposition exists and emits nothing.
  */
 export const CACHE_FETCH_CHANNEL_NAME = "@zingage/cache:fetch";
 
@@ -228,10 +229,10 @@ export const CACHE_FETCH_CHANNEL_NAME = "@zingage/cache:fetch";
  * any disposition added here.
  *
  * Note that publishers OMIT `directivesImpliedBypass` on the cache-read branch
- * rather than publishing it as `false`; it is typed `?: false` so subscribers
- * can still read the property uniformly across the union. `vary` is the
- * mirror image: present on the cache-read branch, omitted on the other, and
- * typed `?: undefined` there so it too reads uniformly.
+ * rather than publishing it as `false`; it is typed `?: false` there so
+ * subscribers can still read the property uniformly across the union. `vary` is the mirror image: present on the cache-read
+ * branch, omitted on the others, and typed `?: undefined` there so it too
+ * reads uniformly.
  */
 export type CacheFetchDisposition =
   | {
@@ -295,6 +296,27 @@ export type CacheFetchDisposition =
        * the key is omitted rather than set to `{}`, which identifies a real
        * variant (see this file's overview).
        */
+      vary?: undefined;
+    }
+  | {
+      /**
+       * The caller passed `onlyIfCached`, and nothing it could use was stored
+       * or awaiting its store write, so the wrapper returned `undefined`
+       * without contacting the producer. "Nothing it could use" includes an
+       * entry usable only while revalidating, when the caller chose
+       * `onUsableWhileRevalidate: "treat-as-miss"`, and any entry at all when
+       * the directives requested a bypass: so this disposition does not mean
+       * the store held nothing for the id.
+       */
+      disposition: "missed-on-only-if-cached";
+      /**
+       * True iff the consumer's directives requested a bypass (`maxAge: 0`),
+       * which only the producer could satisfy: such a request misses without
+       * a cache read. Lets dashboards separate "nothing usable was cached"
+       * from "the directives ruled the cache out".
+       */
+      directivesImpliedBypass: boolean;
+      /** No entry was served, so no variant. Absent, never `{}`. */
       vary?: undefined;
     };
 
