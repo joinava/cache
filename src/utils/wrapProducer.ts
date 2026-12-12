@@ -376,19 +376,111 @@ export function assertResourceTypeCovered(
 }
 
 /**
+ * The value of a wrapped producer's `onlyIfCached` call option: the request may
+ * be answered only from the cache (for `wrapProducer`, that includes entries
+ * whose store write is still in flight), and never by waiting on the producer. When nothing
+ * usable is cached, the wrapped function returns `undefined` (per element, for
+ * the bulk wrappers) instead of calling the producer.
+ *
+ * `onUsableWhileRevalidate` is required because the right answer depends on why
+ * the caller wants a cache-only read. When the best cached entry is usable only
+ * while it is revalidated in the background:
+ *
+ * - `"serve-and-revalidate"` serves it and starts the background revalidation,
+ *   exactly as a normal call would. The caller never waits on the origin, but
+ *   the origin is contacted. Choose it when the goal is latency.
+ * - `"treat-as-miss"` returns `undefined` and leaves the origin alone. Choose
+ *   it when the goal is not to use origin capacity at all.
+ *
+ * (Serving the entry without revalidating it is not offered: the producer
+ * permitted serving it stale only on the condition that it be revalidated.)
+ *
+ * The option names the one case where the two goals disagree. In every other
+ * case `onlyIfCached` behaves the same either way:
+ *
+ * - A usable entry is served.
+ * - An entry usable only if the producer errors is NOT served: with no
+ *   producer call, there is no error to fall back from.
+ * - A producer invocation already in flight for an identical request is not
+ *   waited on, so the call settles as soon as the cache read does.
+ *
+ * Bypass directives (`maxAge: 0`) can only be satisfied by the producer, so
+ * under `onlyIfCached` they always miss, without a cache read. They are not
+ * rejected: a computed `maxAge` (e.g. `Math.max(0, ...)`) can reach 0 without
+ * the caller asking for a bypass. The miss's fetch message reports
+ * `directivesImpliedBypass: true`.
+ *
+ * A cache read failure is rethrown, whatever `onCacheReadFailure` says:
+ * falling back to the producer would contact the origin, and returning
+ * `undefined` would report the outage as a miss.
+ */
+export type OnlyIfCached = {
+  onUsableWhileRevalidate: "serve-and-revalidate" | "treat-as-miss";
+};
+
+/** The per-call options every wrapped producer function accepts. */
+type WrappedCallOptionsBase = { signal?: AbortSignal; onStore?: OnStore };
+
+/**
+ * The per-call options the wrapper implementations take. The wrapped functions'
+ * overloads use the four narrower forms below, in this order:
+ *
+ * 1. {@link OnlyIfCachedCallOptions}: the result may be `undefined`.
+ * 2. {@link OnlyIfCachedOffCallOptions}: `onlyIfCached` typed exactly `false`
+ *    (a literal, or a `false`-typed value); the result is always an entry.
+ *    Before overload 3, which `false` would otherwise match.
+ * 3. {@link MaybeOnlyIfCachedCallOptions}: a value typed as the whole union
+ *    (e.g. `onlyIfCached: cond && { ... }`); the result may be `undefined`.
+ * 4. {@link ProducerAllowedCallOptions}: no `onlyIfCached`; the result is
+ *    always an entry. Last, so `ReturnType`/`Parameters` of a wrapped function
+ *    keep describing a plain call. Overloads 2 and 3 require the key so that a
+ *    call without it reaches this overload.
+ */
+export type WrappedCallOptions = WrappedCallOptionsBase & {
+  onlyIfCached?: false | OnlyIfCached;
+};
+export type OnlyIfCachedCallOptions = WrappedCallOptionsBase & {
+  onlyIfCached: OnlyIfCached;
+};
+export type OnlyIfCachedOffCallOptions = WrappedCallOptionsBase & {
+  onlyIfCached: false;
+};
+export type MaybeOnlyIfCachedCallOptions = WrappedCallOptionsBase & {
+  onlyIfCached: false | OnlyIfCached;
+};
+export type ProducerAllowedCallOptions = WrappedCallOptionsBase;
+
+/**
  * What {@link wrapProducer} returns. Named because it is spelled both in the
  * signature and in the closing cast, far enough apart to drift, and the cast is
  * the only thing that would notice them disagreeing.
+ *
+ * Overloaded on `onlyIfCached`: the result is `undefined` exactly when that
+ * option was passed and nothing usable was cached.
  */
 type WrappedProducerFn<
   RT extends ResourceTypes,
   Covered extends ResourceTypeName<RT>,
   Validators extends AnyValidators,
   Params extends AnyParams,
-> = <Id extends IdOfResourceType<RT[Covered]>>(
-  req: PartialReadonlyConsumerRequest<Params, Id>,
-  options?: { signal?: AbortSignal; onStore?: OnStore },
-) => Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+> = {
+  <Id extends IdOfResourceType<RT[Covered]>>(
+    req: PartialReadonlyConsumerRequest<Params, Id>,
+    options: OnlyIfCachedCallOptions,
+  ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id> | undefined>;
+  <Id extends IdOfResourceType<RT[Covered]>>(
+    req: PartialReadonlyConsumerRequest<Params, Id>,
+    options: OnlyIfCachedOffCallOptions,
+  ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+  <Id extends IdOfResourceType<RT[Covered]>>(
+    req: PartialReadonlyConsumerRequest<Params, Id>,
+    options: MaybeOnlyIfCachedCallOptions,
+  ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id> | undefined>;
+  <Id extends IdOfResourceType<RT[Covered]>>(
+    req: PartialReadonlyConsumerRequest<Params, Id>,
+    options?: ProducerAllowedCallOptions,
+  ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+};
 
 /**
  * Logged by both wrappers when a producer failure is absorbed by the request's
@@ -460,6 +552,15 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * `read` channel. Bypass requests still collapse (only with
  * identical-directive peers -- the collapse key includes directives) and
  * their results are still stored.
+ *
+ * ## Cache-only reads
+ *
+ * A caller that must not wait on the origin passes `onlyIfCached` (see
+ * {@link OnlyIfCached}). The call is then answered only from the cache,
+ * including the in-flight writes described below, and returns `undefined`
+ * instead of calling the producer when nothing usable is cached. The option is
+ * per call because only the caller knows whether it can afford the origin:
+ * the cache itself has no notion of one.
  *
  * ## A producer result is returned without a check
  *
@@ -771,12 +872,14 @@ export default function wrapProducer<
 
   const wrappedProducer = async function (
     req: PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>,
-    callOptions?: { signal?: AbortSignal; onStore?: OnStore },
-  ): Promise<LooseEntry> {
+    callOptions?: WrappedCallOptions,
+  ): Promise<LooseEntry | undefined> {
     const signal = callOptions?.signal;
+    const onlyIfCached = callOptions?.onlyIfCached || undefined;
 
     const finalRequest = completeRequest(req) as LooseRequest;
     const { id, params, directives } = finalRequest;
+    const directivesImpliedBypass = isRequestingCacheBypass(directives);
 
     // Classify once per request: the result dispatches to the producer AND
     // stamps `resourceType` on the fetch/produce messages, so dispatch and
@@ -802,8 +905,6 @@ export default function wrapProducer<
         ...disposition,
       });
     };
-
-    const directivesImpliedBypass = isRequestingCacheBypass(directives);
 
     // Every abort-caused rejection settles the logical request as `aborted`.
     const throwAborted = (collapsed: boolean): never => {
@@ -909,10 +1010,26 @@ export default function wrapProducer<
       return result;
     };
 
+    // Under onlyIfCached, a cache-only miss: nothing settles the request.
+    // `usableIfError` is never served: with no producer call there is no error
+    // to fall back from.
+    const settleOnlyIfCachedMiss = (): undefined => {
+      publishFetch(false, {
+        disposition: "missed-on-only-if-cached",
+        directivesImpliedBypass,
+      });
+      notifyStore([], callOptions?.onStore);
+      return undefined;
+    };
+
     // Bypass requests skip the cache read entirely (see the function docs):
     // no `read` message, guaranteed producer contact, result still stored,
-    // still collapsed with identical-directive peers.
+    // still collapsed with identical-directive peers. Under onlyIfCached, only
+    // the producer could satisfy them, so they miss -- without the read either.
     if (directivesImpliedBypass) {
+      if (onlyIfCached) {
+        return settleOnlyIfCachedMiss();
+      }
       logTrace(
         `request has cache-bypassing directives; skipping the cache read`,
         { id, params },
@@ -941,6 +1058,13 @@ export default function wrapProducer<
       // `aborted` settlement); don't assume a read failure.
       if (signal?.aborted) {
         throwAborted(false);
+      }
+
+      // Under onlyIfCached, the producer fallback is off limits, and a miss
+      // would misreport the outage. The request never reached a disposition:
+      // no fetch message.
+      if (onlyIfCached) {
+        throw e;
       }
 
       switch (onCacheReadFailure) {
@@ -977,7 +1101,9 @@ export default function wrapProducer<
     // If we're here, we either don't have usable content at all, or we have
     // content that's only usable in the event of an origin error, or if we make
     // a background request to revalidate it. In any case, we're gonna need to
-    // contact the origin for the result.
+    // contact the origin for the result -- unless the caller passed
+    // onlyIfCached, which settles below without contacting it (or, for
+    // "serve-and-revalidate", contacts it only in the background).
     //
     // TODO: Support validation requests and invalidation. How to do this is
     // actually tricker than it seems. There are questions like does the
@@ -1005,13 +1131,15 @@ export default function wrapProducer<
     // The trigger labels the invocation's INITIATING cause; if this call
     // instead rides an invocation already in flight, that invocation's
     // original trigger stands.
-    const attached = collapsedCallProducerAndStore(
-      usableWhileRevalidate ? "revalidation" : "miss",
-      finalRequest,
-      resourceType,
-    );
-
-    if (usableWhileRevalidate) {
+    if (
+      usableWhileRevalidate &&
+      onlyIfCached?.onUsableWhileRevalidate !== "treat-as-miss"
+    ) {
+      const attached = collapsedCallProducerAndStore(
+        "revalidation",
+        finalRequest,
+        resourceType,
+      );
       // swallow error rather than crash.
       attached.promise.catch(() => {
         logWarning(
@@ -1030,7 +1158,16 @@ export default function wrapProducer<
       return usableWhileRevalidate;
     }
 
-    return settleOnProducer(attached, usableIfError);
+    // Nothing usable without waiting on the producer, which onlyIfCached
+    // forbids.
+    if (onlyIfCached) {
+      return settleOnlyIfCachedMiss();
+    }
+
+    return settleOnProducer(
+      collapsedCallProducerAndStore("miss", finalRequest, resourceType),
+      usableIfError,
+    );
   };
 
   // SAFETY: the runtime function is id-erased internally (see LooseProducer),

@@ -116,4 +116,4 @@ export {
 } from "./utils/varyHelpers.js";
 export type { VariantKey, VaryKeys } from "./utils/varyHelpers.js";
 
-export type { OnStore } from "./utils/wrapProducer.js";
+export type { OnlyIfCached, OnStore } from "./utils/wrapProducer.js";
