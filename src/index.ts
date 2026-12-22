@@ -77,8 +77,12 @@ export {
   coveredTypes,
   default as wrapProducer,
   type CoveringProducer,
+  type MaybeOnlyIfCachedCallOptions,
+  type OnlyIfCachedCallOptions,
+  type OnlyIfCachedOffCallOptions,
   type ProducersFor,
   type ResourceTypeProducer,
+  type WrappedCallOptions,
   type WrapProducerOptions,
 } from "./utils/wrapProducer.js";
 
