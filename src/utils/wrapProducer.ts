@@ -820,7 +820,9 @@ export default function wrapProducer<
         publishCacheProduce({
           cache: cache.name,
           trigger: invocation.trigger,
-          requests: [{ resourceType, resourceId: req.id }],
+          requests: [
+            { resourceType, resourceId: req.id, directives: req.directives },
+          ],
           collapsedCallerCount: invocation.attachedCallerCount(),
           outcome,
           failedRequestCount: outcome === "error" ? 1 : 0,
@@ -901,6 +903,7 @@ export default function wrapProducer<
         cache: cache.name,
         resourceType,
         resourceId: id,
+        directives,
         collapsed,
         ...disposition,
       });

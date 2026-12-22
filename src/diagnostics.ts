@@ -1,7 +1,9 @@
 import type { Channel } from "node:diagnostics_channel";
+import type { ReadonlyDeep } from "type-fest";
 import * as diagnosticsChannel from "node:diagnostics_channel";
 import type { AnyParams } from "./types/01_Params.js";
 import type { AnyValidators } from "./types/02_Validators.js";
+import type { ConsumerDirectives } from "./types/03_ConsumerRequest.js";
 import type { Vary } from "./types/04_ProducerResult.js";
 import type { StoreEntryRelationship } from "./types/06_Store.js";
 
@@ -326,6 +328,11 @@ export type CacheFetchDisposition =
 export type CacheFetchMessage = Attribution & {
   resourceId: string;
   /**
+   * The directives this caller sent, or `{}` when it sent none. An absent
+   * `maxAge` means the caller set no age limit.
+   */
+  directives: ReadonlyDeep<ConsumerDirectives>;
+  /**
    * True if this request's own SETTLEMENT rode an already-in-flight producer
    * call -- it was answered (or errored/aborted) via an invocation some
    * other caller initiated. Cache-served settlements report false even when
@@ -387,8 +394,17 @@ export type CacheProduceMessage = {
    * them. Length 1 except for bulk producers, whose batches MAY span resource
    * types -- so read each element's own `resourceType`; do not treat
    * `requests[0].resourceType` as the invocation's type.
+   *
+   * `directives` are the directives sent for that element, or `{}` when none
+   * were sent. They hold for every caller that `collapsedCallerCount` counts,
+   * not only the initiator, because the collapse key includes each request's
+   * directives. Elements of one bulk batch can have different directives.
    */
-  requests: readonly { resourceType: string; resourceId: string }[];
+  requests: readonly {
+    resourceType: string;
+    resourceId: string;
+    directives: ReadonlyDeep<ConsumerDirectives>;
+  }[];
   /**
    * Total logical callers this invocation served: the initiator plus every
    * rider that collapsed onto it (≥ 1; a background revalidation with no

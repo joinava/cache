@@ -1012,13 +1012,16 @@ describe("diagnostics channels (§6.5)", () => {
         producerByIdType(cache.resourceTypes, { site_day: producer }),
       );
       try {
-        const first = getSite({ id: "site:a" });
+        // Directives are part of the collapse key, so the one set that the
+        // produce message carries is true of the rider too.
+        const directives = { maxAge: 60 };
+        const first = getSite({ id: "site:a", directives });
         await waitUntil(
           () => producer.mock.callCount() === 1,
           "the initiator's invocation starting",
           10_000,
         );
-        const second = getSite({ id: "site:a" });
+        const second = getSite({ id: "site:a", directives: { maxAge: 60 } });
         // The rider publishes its own read BEFORE consulting the collapse
         // registry, so once its read is visible the attach has already
         // happened -- on an invocation the gate guarantees is still
@@ -1055,7 +1058,9 @@ describe("diagnostics channels (§6.5)", () => {
         expectProduceMessage(capture.produce[0], {
           cache: name,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: "site:a" }],
+          requests: [
+            { resourceType: "site_day", resourceId: "site:a", directives },
+          ],
           collapsedCallerCount: 2,
           outcome: "success",
         });
@@ -1068,6 +1073,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -1076,6 +1082,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: true,
@@ -1333,7 +1340,11 @@ describe("diagnostics channels (§6.5)", () => {
         expect(capture.read[0]?.resourceType).to.equal("visits");
         expect(capture.fetch[0]?.resourceType).to.equal("visits");
         expect(capture.produce[0]?.requests).to.deep.equal([
-          { resourceType: "visits", resourceId: "no-structure-at-all" },
+          {
+            resourceType: "visits",
+            resourceId: "no-structure-at-all",
+            directives: {},
+          },
         ]);
         expect(capture.storeEntry[0]?.resourceType).to.equal("visits");
       } finally {
@@ -1777,9 +1788,15 @@ describe("diagnostics channels (§6.5)", () => {
         }),
       );
       try {
+        // One batch, a different set of directives per element.
+        const siteDirectives = { maxAge: 60 };
+        const bizDirectives = {
+          maxAge: 600,
+          maxStale: { withoutRevalidation: 5, whileRevalidate: 5, ifError: 5 },
+        };
         const results = await getBulk([
-          { id: "site:a" },
-          { id: "biz:b" },
+          { id: "site:a", directives: siteDirectives },
+          { id: "biz:b", directives: bizDirectives },
           { id: "site:c" },
         ]);
 
@@ -1814,9 +1831,17 @@ describe("diagnostics channels (§6.5)", () => {
         expect(capture.produce[0]?.trigger).to.equal("miss");
         expect(capture.produce[0]?.outcome).to.equal("success");
         expect(capture.produce[0]?.requests).to.deep.equal([
-          { resourceType: "site_day", resourceId: "site:a" },
-          { resourceType: "business_slice", resourceId: "biz:b" },
-          { resourceType: "site_day", resourceId: "site:c" },
+          {
+            resourceType: "site_day",
+            resourceId: "site:a",
+            directives: siteDirectives,
+          },
+          {
+            resourceType: "business_slice",
+            resourceId: "biz:b",
+            directives: bizDirectives,
+          },
+          { resourceType: "site_day", resourceId: "site:c", directives: {} },
         ]);
 
         // One read and one fetch per request element.
@@ -1827,6 +1852,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "business_slice",
           resourceId: "biz:b",
+          directives: bizDirectives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -1835,6 +1861,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives: siteDirectives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -1906,8 +1933,8 @@ describe("diagnostics channels (§6.5)", () => {
         expect(
           sortByResourceId(capture.produce[0]?.requests ?? []),
         ).to.deep.equal([
-          { resourceType: "site_day", resourceId: "site:bad" },
-          { resourceType: "site_day", resourceId: "site:ok" },
+          { resourceType: "site_day", resourceId: "site:bad", directives: {} },
+          { resourceType: "site_day", resourceId: "site:ok", directives: {} },
         ]);
       } finally {
         capture.stop();
@@ -2587,17 +2614,18 @@ describe("diagnostics channels (§6.5)", () => {
         phase.producerHealthy = false;
         await delay(150); // the revalidated entry (freshUntilAge 0.1) is stale again
         const t3Start = capture.all.length;
+        const ifErrorWindowDirectives = {
+          maxStale: {
+            withoutRevalidation: 0,
+            whileRevalidate: 0,
+            ifError: 100,
+          },
+        };
         const ifErrorRes = await getVisits({
           id: siteId,
           // Consumer directives put this request outside the SWR window but
           // inside the if-error window.
-          directives: {
-            maxStale: {
-              withoutRevalidation: 0,
-              whileRevalidate: 0,
-              ifError: 100,
-            },
-          },
+          directives: ifErrorWindowDirectives,
         });
         expect(ifErrorRes.content).to.equal("site-visits-v1");
         expect(capture.all[t3Start]).to.deep.equal({
@@ -2614,6 +2642,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: siteId,
+          directives: ifErrorWindowDirectives,
           disposition: "served-stale-after-error",
           collapsed: false,
           vary: {},
@@ -2622,7 +2651,13 @@ describe("diagnostics channels (§6.5)", () => {
         expectProduceMessage(capture.produce[2], {
           cache: name,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: siteId }],
+          requests: [
+            {
+              resourceType: "site_day",
+              resourceId: siteId,
+              directives: ifErrorWindowDirectives,
+            },
+          ],
           collapsedCallerCount: 1,
           outcome: "error",
           minDurationMs: 15,
@@ -2630,16 +2665,13 @@ describe("diagnostics channels (§6.5)", () => {
 
         // ---- outage, caller OUTSIDE the if-error window: the error surfaces ----
         const t4Start = capture.all.length;
+        const noStaleDirectives = {
+          maxStale: { withoutRevalidation: 0, whileRevalidate: 0, ifError: 0 },
+        };
         const thrown = await expectRejection(() =>
           getVisits({
             id: siteId,
-            directives: {
-              maxStale: {
-                withoutRevalidation: 0,
-                whileRevalidate: 0,
-                ifError: 0,
-              },
-            },
+            directives: noStaleDirectives,
           }),
         );
         expect(thrown).to.equal(outageError);
@@ -2656,6 +2688,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: siteId,
+          directives: noStaleDirectives,
           disposition: "producer-error",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -2663,7 +2696,13 @@ describe("diagnostics channels (§6.5)", () => {
         expectProduceMessage(capture.produce[3], {
           cache: name,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: siteId }],
+          requests: [
+            {
+              resourceType: "site_day",
+              resourceId: siteId,
+              directives: noStaleDirectives,
+            },
+          ],
           collapsedCallerCount: 1,
           outcome: "error",
           minDurationMs: 15,
