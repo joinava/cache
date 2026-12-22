@@ -9,6 +9,7 @@ import type {
   Vary,
 } from "../types/index.js";
 import {
+  age,
   birthDate,
   classify,
   EntryClassification,
@@ -66,6 +67,17 @@ export type CacheReadOutcome =
        */
       vary?: undefined;
     };
+
+/**
+ * What a fetch message says about the stored entry it was answered with. Every
+ * cache-served publish site spreads this, so none can report one field without
+ * the other. Call it when the entry is served: `age` is measured to now.
+ */
+export function servedEntryAttribution(
+  entry: Entry<CacheSpec, AnyValidators, AnyParams>,
+): { vary: Vary<AnyParams>; age: number } {
+  return { vary: entry.vary, age: age(entry, new Date()) };
+}
 
 /** Select the newest suitable entry; equal birth dates select the later candidate. */
 function bestEntry<

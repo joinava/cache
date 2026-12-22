@@ -22,6 +22,7 @@ import {
   collapsedInvocationTaskCreator,
   type CollapsedInvocation,
 } from "./collapsedTaskCreator.js";
+import { servedEntryAttribution } from "./cacheHelpers.js";
 import { normalizeVary } from "./normalization.js";
 import {
   completeRequest,
@@ -625,7 +626,7 @@ export function wrapBulkProducer<
                   });
                   item.settleFetchOnce(attached.rode, {
                     disposition: "served-stale-after-error",
-                    vary: fallback.vary,
+                    ...servedEntryAttribution(fallback),
                   });
                   return fallback;
                 } else {
@@ -772,7 +773,10 @@ export function wrapBulkProducer<
         if (!entry) {
           return [];
         }
-        item.settleFetchOnce(false, { disposition, vary: entry.vary });
+        item.settleFetchOnce(false, {
+          disposition,
+          ...servedEntryAttribution(entry),
+        });
         orderedResults[item.index] = entry;
         return [item];
       });

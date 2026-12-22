@@ -502,6 +502,61 @@ describe("diagnostics channels (§6.5)", () => {
   });
 
   describe("fetch channel (§6.5.2)", () => {
+    [
+      { label: "wrapProducer", bulk: false },
+      { label: "wrapBulkProducer", bulk: true },
+    ].forEach(({ label, bulk }) => {
+      it(`${label}: every cache-served disposition reports the served entry's age, counted from its birth date`, async () => {
+        const { name, cache } = makeHarness("fetch-served-age");
+        // Each was already 20s old when its producer returned it, 10s ago.
+        const stored = { content: "v", date: secondsAgo(10), initialAge: 20 };
+        await cache.store([
+          { ...stored, id: "site:fresh", directives: freshFor100 },
+          { ...stored, id: "site:swr", directives: swrWindowDirectives },
+          {
+            ...stored,
+            id: "site:if-error",
+            directives: ifErrorWindowDirectives,
+          },
+        ]);
+        const capture = captureChannels(name);
+        const failing = async () => {
+          throw new Error("origin down");
+        };
+        const getOne = bulk
+          ? wrapBulkProducer(
+              { cache },
+              bulkProducerByIdType(cache.resourceTypes, {
+                site_day: async (reqs) =>
+                  reqs.map(() => new Error("origin down")),
+              }),
+            )
+          : undefined;
+        const getSite = wrapProducer(
+          { cache },
+          producerByIdType(cache.resourceTypes, { site_day: failing }),
+        );
+        const ids = ["site:fresh", "site:swr", "site:if-error"] as const;
+        try {
+          await (getOne
+            ? getOne(ids.map((id) => ({ id })))
+            : Promise.all(ids.map(async (id) => getSite({ id }))));
+          const byId = new Map(capture.fetch.map((m) => [m.resourceId, m]));
+          expect(ids.map((id) => byId.get(id)?.disposition)).to.deep.equal([
+            "served-from-cache",
+            "served-stale-while-revalidating",
+            "served-stale-after-error",
+          ]);
+          ids.forEach((id) => {
+            expect(byId.get(id)?.age).to.be.within(30, 35);
+          });
+        } finally {
+          capture.stop();
+          await cache.close();
+        }
+      });
+    });
+
     it("served-from-cache: a hit settles the fetch without producer contact", async () => {
       const { name, cache } = makeHarness("fetch-hit");
       await cache.store([
