@@ -90,6 +90,7 @@ const missMessage = (
   cache: name,
   resourceType: "site_day",
   resourceId,
+  directives: directivesImpliedBypass ? { maxAge: 0 } : {},
   collapsed: false,
   disposition: "missed-on-only-if-cached",
   directivesImpliedBypass,
@@ -326,7 +327,9 @@ describe("onlyIfCached: wrapBulkProducer", () => {
     await waitUntil(() => h.capture.produce.length === 1, "revalidation");
     expect(h.capture.produce[0]).to.deep.include({
       trigger: "revalidation",
-      requests: [{ resourceType: "site_day", resourceId: "site:swr" }],
+      requests: [
+        { resourceType: "site_day", resourceId: "site:swr", directives: {} },
+      ],
     });
   });
 

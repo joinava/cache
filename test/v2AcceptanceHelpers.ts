@@ -10,6 +10,7 @@ import {
   resourceType,
   type CacheFetchMessage,
   type CacheProduceMessage,
+  type ConsumerDirectives,
   type CacheReadMessage,
   type CacheStoreEntryMessage,
   type ResourceTypes,
@@ -248,6 +249,10 @@ export const sortByResourceId = <T extends { resourceId: string }>(
  * (it served an entry, but not out of a stored variant this request read; see
  * `CacheFetchDisposition`). `expected` never carries the key, so a published
  * `vary: {}` reads as an extra field and fails here.
+ *
+ * `directives` defaults to `{ maxAge: 0 }` for a bypass and to `{}`, which is
+ * what a request without directives publishes, for everything else. Pass it
+ * when the test sends other directives. The helpers below do the same.
  */
 export function expectProducerPathFetch(
   msg: CacheFetchMessage | undefined,
@@ -258,10 +263,14 @@ export function expectProducerPathFetch(
     collapsed: boolean;
     disposition: "served-from-producer" | "producer-error" | "aborted";
     directivesImpliedBypass: boolean;
+    directives?: ConsumerDirectives;
   },
 ): void {
   assert.ok(msg, "expected a producer-path fetch message, got none");
-  expect(msg).to.deep.equal(expected);
+  expect(msg).to.deep.equal({
+    directives: expected.directivesImpliedBypass ? { maxAge: 0 } : {},
+    ...expected,
+  });
 }
 
 /**
@@ -291,10 +300,11 @@ export function expectCachePathFetch(
       | "served-stale-while-revalidating"
       | "served-stale-after-error";
     vary: Record<string, unknown>;
+    directives?: ConsumerDirectives;
   },
 ): void {
   assert.ok(msg, "expected a cache-path fetch message, got none");
-  expect(msg).to.deep.equal(expected);
+  expect(msg).to.deep.equal({ directives: {}, ...expected });
 }
 
 /**
@@ -313,7 +323,11 @@ export function expectProduceMessage(
   expected: {
     cache: string;
     trigger: "miss" | "revalidation" | "bypass";
-    requests: readonly { resourceType: string; resourceId: string }[];
+    requests: readonly {
+      resourceType: string;
+      resourceId: string;
+      directives?: ConsumerDirectives;
+    }[];
     collapsedCallerCount: number;
     outcome: "success" | "error";
     failedRequestCount?: number;
@@ -326,7 +340,12 @@ export function expectProduceMessage(
   expect(Number.isFinite(durationMs)).to.equal(true);
   expect(durationMs).to.be.at.least(expected.minDurationMs ?? 0);
   expect(sortByResourceId(requests)).to.deep.equal(
-    sortByResourceId(expected.requests),
+    sortByResourceId(
+      expected.requests.map((req) => ({
+        directives: expected.trigger === "bypass" ? { maxAge: 0 } : {},
+        ...req,
+      })),
+    ),
   );
   expect(rest).to.deep.equal({
     cache: expected.cache,

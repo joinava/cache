@@ -338,6 +338,7 @@ export function wrapBulkProducer<
           requests: requestItems.map((it) => ({
             resourceType: it.resourceType,
             resourceId: it.req.id,
+            directives: it.req.directives,
           })),
           collapsedCallerCount: invocation.attachedCallerCount(),
           outcome,
@@ -503,6 +504,7 @@ export function wrapBulkProducer<
             cache: cache.name,
             resourceType: resourceType,
             resourceId: req.id,
+            directives: finalRequest.directives,
             collapsed,
             ...disposition,
           });
