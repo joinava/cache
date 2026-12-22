@@ -36,8 +36,9 @@ import type {
 import type { Bind2 } from "../../types/utils.js";
 import { restoreInfinityInDirectives } from "../../utils/normalization.js";
 import {
+  compareWithStored,
+  type StoredEntryForComparison,
   validatorsAsStored,
-  validatorsEqual,
 } from "../../utils/normalizedProducerResultResourceHelpers.js";
 import {
   defaultLoggersByComponent,
@@ -232,12 +233,6 @@ function varyMatchesParamsSql(
     end
   ))`;
 }
-
-/** What change detection needs from the entry a write replaces. */
-type ExistingStoredData = {
-  readonly validators: Partial<AnyValidators>;
-  readonly birthDate: Date;
-};
 
 /**
  * This class implements a store for cache entries, backed by Postgres. For
@@ -559,15 +554,18 @@ export default class PostgresStore<
     type OldRow = {
       resource_id: string;
       vary: Readonly<NormalizedVary<Params>>;
-      validators: Partial<Validators>;
-      // In its serialized (ISO string) form, like the rest of the jsonb entry.
-      date: string;
-      initial_age: number;
-    };
+    } & StoredEntryForComparison;
     const readOldAndUpsert = (batch: typeof rows) =>
       this.db
         .with("old", (db) =>
-          db.selectFrom(this.tableName)
+          db.selectFrom([
+            this.tableName,
+            // One function call instead of one `entry -> 'key'` per field:
+            // Postgres decompresses a large entry again for every `->`.
+            sql<StoredEntryForComparison>`jsonb_to_record(${sql.ref("entry")})`.as<"old_entry">(
+              sql`old_entry(validators jsonb, "date" text, "initialAge" float8)`,
+            ),
+          ])
             .where((eb) => eb.or(batch.map((row) => eb.and([
               eb("resource_id", "=", row.resource_id),
               eb("vary", "=", sql<Readonly<NormalizedVary<Params>>>`${row.vary}::jsonb`),
@@ -575,12 +573,12 @@ export default class PostgresStore<
             // An expired row is not live, so the new entry is compared as
             // "is-new". The upsert below replaces the expired row.
             .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
-            .select((eb) => [
+            .select([
               "resource_id",
               "vary",
-              sql<Partial<Validators>>`${eb.ref("entry")} -> 'validators'`.as("validators"),
-              sql<string>`${eb.ref("entry")} -> 'date'`.as("date"),
-              sql<number>`${eb.ref("entry")} -> 'initialAge'`.as("initial_age"),
+              "old_entry.validators",
+              "old_entry.date",
+              "old_entry.initialAge",
             ]),
         )
         .with("upsert", (db) =>
@@ -619,15 +617,12 @@ export default class PostgresStore<
     // A concurrent writer may still commit between that snapshot
     // and an upsert, so this metadata remains approximate under same-slot races.
     // Build comparison metadata after the transaction releases its connection.
-    const oldBySlot = new Map<string, ExistingStoredData>();
+    const oldBySlot = new Map<string, StoredEntryForComparison>();
     await timeSlicedForEach(oldRows, (row) => {
-      oldBySlot.set(this.slotKey({ id: row.resource_id, vary: row.vary }), {
-        validators: row.validators,
-        birthDate: entryUtils.birthDate({
-          date: new Date(row.date),
-          initialAge: row.initial_age,
-        }),
-      });
+      oldBySlot.set(
+        this.slotKey({ id: row.resource_id, vary: row.vary }),
+        row,
+      );
     });
 
     // Map back onto the full input order; every input that isn't a winner (a
@@ -743,12 +738,12 @@ export default class PostgresStore<
   }
 
   /**
-   * How an incoming entry's validators relate to the slot's pre-call entry.
-   * Empty incoming validators are omitted; a slot absent from the map is is-new.
+   * How an incoming entry relates to the slot's pre-call entry. Returns `{}`
+   * when the incoming validators are empty; a slot absent from the map is is-new.
    */
   #relationshipToExisting(
     entry: Entry<Spec, Validators, Params>,
-    oldBySlot: ReadonlyMap<string, ExistingStoredData>,
+    oldBySlot: ReadonlyMap<string, StoredEntryForComparison>,
   ): StoreEntryResult {
     // The old side comes back from jsonb and so is already in JSON-serialized
     // form; normalize the raw in-memory incoming side to match, so both the
@@ -762,15 +757,7 @@ export default class PostgresStore<
     if (old === undefined) {
       return { relationshipToExistingStoredData: "is-new" };
     }
-    return {
-      relationshipToExistingStoredData: validatorsEqual(
-        old.validators,
-        newValidators,
-      )
-        ? "unchanged"
-        : "changed",
-      existingStoredDataBirthDate: old.birthDate,
-    };
+    return compareWithStored(newValidators, old);
   }
 
   async delete(id: Spec["id"]): Promise<void> {

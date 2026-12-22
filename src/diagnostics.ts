@@ -465,9 +465,52 @@ export function publishCacheProduce(message: CacheProduceMessage): void {
  * attributed with no name threading.
  *
  * Subscribers can use these events to, e.g., observe how often cached data is
- * actually changing at the origin.
+ * actually changing at the origin, and at what age (see
+ * {@link CacheStoreEntryComparison}).
  */
 export const CACHE_STORE_ENTRY_CHANNEL_NAME = "@zingage/cache:store-entry";
+
+/**
+ * How a stored entry compared with what its variant previously held. A union,
+ * so that only a message that reports a comparison can carry the age of the
+ * data it compared with.
+ */
+export type CacheStoreEntryComparison =
+  | {
+      /**
+       * `"is-new"`, or `undefined` when the store didn't report a relationship
+       * for this entry (it didn't perform the check, the entry had empty
+       * validators so there was nothing to compare on, or the entry was an
+       * in-call duplicate that lost to a newer entry for the same variant and
+       * so was never persisted). See {@link StoreEntryRelationship}.
+       */
+      relationshipToExistingStoredData: "is-new" | undefined;
+      /** Nothing was compared, so no age. Absent, never 0. */
+      ageOfExistingStoredData?: undefined;
+    }
+  | {
+      /** See {@link StoreEntryRelationship}. */
+      relationshipToExistingStoredData: Exclude<
+        StoreEntryRelationship,
+        "is-new"
+      >;
+      /**
+       * How old the compared stored data was, in seconds, when the new data was
+       * generated: the time between the two birth dates. With
+       * `relationshipToExistingStoredData`, it answers how often data changes
+       * within a given age, i.e. how often a `maxAge` of that age would have
+       * served outdated content.
+       *
+       * Measured to the new entry's birth date rather than to the time of the
+       * write, so that a slow store or a producer that is itself a cache doesn't
+       * inflate it. NEGATIVE when the write put older data over newer data.
+       *
+       * OMITTED when it isn't known: the store didn't report the birth date (see
+       * `StoreEntryResult.existingStoredDataBirthDate`), or a producer gave a
+       * non-finite `initialAge` or an invalid `date`.
+       */
+      ageOfExistingStoredData?: number;
+    };
 
 /**
  * The message type published to the store-entry diagnostics channel.
@@ -484,32 +527,7 @@ export type CacheStoreEntryMessage = Attribution & {
   vary: Vary<AnyParams>;
   /** The stored entry's validators, on which the comparison was keyed */
   validators: Partial<AnyValidators>;
-  /**
-   * How the entry's value relates to what the variant previously held (see
-   * {@link StoreEntryRelationship}), or `undefined` when the store
-   * didn't report a relationship for this entry (it didn't perform the
-   * check, the entry had empty validators so there was nothing to compare
-   * on, or the entry was an in-call duplicate that lost to a newer entry for
-   * the same variant and so was never persisted).
-   */
-  relationshipToExistingStoredData: StoreEntryRelationship | undefined;
-  /**
-   * How old the compared stored data was, in seconds, when the new data was
-   * generated: the time between the two birth dates. With
-   * `relationshipToExistingStoredData`, it answers how often data changes
-   * within a given age, i.e. how often a `maxAge` of that age would have served
-   * outdated content.
-   *
-   * Measured to the new entry's birth date rather than to the time of the
-   * write, so that a slow store or a producer that is itself a cache doesn't
-   * inflate it. NEGATIVE when the write put older data over newer data.
-   *
-   * OMITTED unless the relationship is `"unchanged"` or `"changed"`: otherwise
-   * nothing was compared. Also omitted if the store doesn't report the birth
-   * date (see `StoreEntryResult.existingStoredDataBirthDate`).
-   */
-  ageOfExistingStoredData?: number;
-};
+} & CacheStoreEntryComparison;
 
 /**
  * The diagnostics channel for store-entry events. Subscribe with

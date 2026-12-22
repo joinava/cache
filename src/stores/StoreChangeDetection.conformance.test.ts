@@ -544,6 +544,31 @@ function defineChangeDetectionConformance(
     });
   });
 
+  it("omits the compared entry's birth date when its date or initialAge is unusable", async () => {
+    await withStore(createFixture, async (store) => {
+      const unusable = [
+        { initialAge: NaN },
+        { initialAge: Infinity },
+        { date: new Date(NaN) },
+      ];
+      const entries = (opts: (i: number) => object) =>
+        unusable.map((_, i) => ({
+          entry: makeEntry(`id-${i}`, "v", varyOnFormat, {
+            validators: { etag: "1" },
+            ...opts(i),
+          }),
+          maxStoreForSeconds: 60,
+        }));
+      await store.store(entries((i) => unusable[i]!));
+      assert.deepEqual(
+        await store.store(entries(() => ({}))),
+        unusable.map(() => ({
+          relationshipToExistingStoredData: "unchanged",
+        })),
+      );
+    });
+  });
+
   // -- Result array is parallel to input (length + order), mixed batch -------
 
   it("returns a result array parallel to the input entries for a mixed batch", async () => {

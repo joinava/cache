@@ -7,6 +7,7 @@ import {
   cacheStoreEntryChannel,
   publishCacheRead,
   publishCacheStoreEntry,
+  type CacheStoreEntryComparison,
 } from "./diagnostics.js";
 import type { ReadonlyConsumerRequest } from "./types/03_ConsumerRequest.js";
 import {
@@ -809,7 +810,6 @@ export default class Cache<
         const i = retainedIndexes[j]!;
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         const { entry } = entriesWithTimes[i]!;
-        const { existingStoredDataBirthDate } = result;
         publishCacheStoreEntry({
           cache: this.name,
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -817,14 +817,7 @@ export default class Cache<
           resourceId: entry.id,
           vary: entry.vary,
           validators: entry.validators,
-          relationshipToExistingStoredData:
-            result.relationshipToExistingStoredData,
-          ...(existingStoredDataBirthDate !== undefined && {
-            ageOfExistingStoredData:
-              (entryUtils.birthDate(entry).valueOf() -
-                existingStoredDataBirthDate.valueOf()) /
-              1000,
-          }),
+          ...storeEntryComparison(result, entryUtils.birthDate(entry)),
         });
       });
     }
@@ -1160,4 +1153,27 @@ export function singleTypeCacheOptions<
   // caller supplied (or an accept-everything guard when they supplied none, in
   // which case `Id` really is `string`).
   return build as unknown as SingleTypeCacheOptionsBuilder<Content>;
+}
+
+/** The comparison fields of an entry's `store-entry` message. */
+function storeEntryComparison(
+  result: StoreEntryResult,
+  newDataBirthDate: Date,
+): CacheStoreEntryComparison {
+  if (result.existingStoredDataBirthDate === undefined) {
+    return {
+      relationshipToExistingStoredData: result.relationshipToExistingStoredData,
+    };
+  }
+  const age = entryUtils.age(
+    { date: result.existingStoredDataBirthDate, initialAge: 0 },
+    newDataBirthDate,
+  );
+  return {
+    relationshipToExistingStoredData: result.relationshipToExistingStoredData,
+    // Producers supply `date` and `initialAge` unchecked, so the new entry's
+    // birth date can be an invalid Date. NaN would pass a subscriber's range
+    // checks.
+    ...(Number.isFinite(age) && { ageOfExistingStoredData: age }),
+  };
 }

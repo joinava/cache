@@ -34,8 +34,10 @@ import {
   type CacheFetchMessage,
   type CacheProduceMessage,
   type CacheReadMessage,
+  type CacheStoreEntryComparison,
   type CacheStoreEntryMessage,
   type ResourceTypes,
+  type StoreEntryResult,
 } from "./index.js";
 import wrapProducer from "./utils/wrapProducer.js";
 
@@ -2269,7 +2271,6 @@ describe("diagnostics channels (§6.5)", () => {
       const base = Date.now();
       const at = (seconds: number) => new Date(base + seconds * 1000);
       try {
-        await storeAt("a", at(-90));
         await storeAt("a", at(-30));
         // Born at -40: its producer had already held it for 40 seconds.
         await storeAt("b", at(0), 40);
@@ -2281,17 +2282,69 @@ describe("diagnostics channels (§6.5)", () => {
           ]),
         ).to.deep.equal([
           ["is-new", undefined],
-          ["unchanged", 60],
           ["changed", -10],
           ["unchanged", 40],
         ]);
-        expect(capture.storeEntry[0]).to.not.have.property(
-          "ageOfExistingStoredData",
-        );
       } finally {
         capture.stop();
         await cache.close();
       }
+    });
+
+    it("ageOfExistingStoredData is omitted when either entry's birth date is invalid", async () => {
+      const { name, cache } = makeHarness("store-entry-age-invalid");
+      const capture = captureChannels(name);
+      try {
+        // Each NaN makes two comparisons unmeasurable: as the new entry, then
+        // as the stored one.
+        for (const initialAge of [0, NaN, 0, 0]) {
+          await cache.store([
+            {
+              id: "site:a",
+              content: "v",
+              validators: { contentHash: "v" },
+              directives: freshFor100,
+              initialAge,
+            },
+          ]);
+        }
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            "ageOfExistingStoredData" in m,
+          ]),
+        ).to.deep.equal([
+          ["is-new", false],
+          ["unchanged", false],
+          ["unchanged", false],
+          ["unchanged", true],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("the types allow an age or birth date only beside a comparison", () => {
+      const compared: StoreEntryResult = {
+        relationshipToExistingStoredData: "changed",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const isNew: StoreEntryResult = {
+        relationshipToExistingStoredData: "is-new",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- no relationship, so nothing was compared
+      const notCompared: StoreEntryResult = {
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const message: CacheStoreEntryComparison = {
+        relationshipToExistingStoredData: "is-new",
+        ageOfExistingStoredData: 1,
+      };
+      void [compared, isNew, notCompared, message];
     });
 
     it("ageOfExistingStoredData is omitted when the store doesn't report a birth date", async () => {
