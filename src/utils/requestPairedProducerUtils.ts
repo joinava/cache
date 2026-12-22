@@ -29,6 +29,17 @@ export function completeRequest<Params extends AnyParams, Id extends string>(
 }
 
 /**
+ * The `maxAge` field of a diagnostics message: present exactly when the
+ * request's directives set one, so "no age limit" is never published as
+ * `maxAge: undefined`.
+ */
+export function maxAgeAttribution(
+  directives: ReadonlyDeep<ConsumerDirectives>,
+): { maxAge?: number } {
+  return directives.maxAge === undefined ? {} : { maxAge: directives.maxAge };
+}
+
+/**
  * Whether a producer's answer is a `FailedPrimaryProducerResult`: the primary
  * failed, and only the supplementals are usable. Only an `Error` in the
  * `error` key makes an answer a failed primary. A successful result's `error`

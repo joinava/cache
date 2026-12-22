@@ -258,6 +258,7 @@ export function expectProducerPathFetch(
     collapsed: boolean;
     disposition: "served-from-producer" | "producer-error" | "aborted";
     directivesImpliedBypass: boolean;
+    maxAge?: number;
   },
 ): void {
   assert.ok(msg, "expected a producer-path fetch message, got none");
@@ -291,6 +292,7 @@ export function expectCachePathFetch(
       | "served-stale-while-revalidating"
       | "served-stale-after-error";
     vary: Record<string, unknown>;
+    maxAge?: number;
   },
 ): void {
   assert.ok(msg, "expected a cache-path fetch message, got none");
@@ -313,7 +315,11 @@ export function expectProduceMessage(
   expected: {
     cache: string;
     trigger: "miss" | "revalidation" | "bypass";
-    requests: readonly { resourceType: string; resourceId: string }[];
+    requests: readonly {
+      resourceType: string;
+      resourceId: string;
+      maxAge?: number;
+    }[];
     collapsedCallerCount: number;
     outcome: "success" | "error";
     failedRequestCount?: number;

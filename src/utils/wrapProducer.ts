@@ -47,6 +47,7 @@ import {
 import {
   completeRequest,
   isFailedPrimaryProducerResult,
+  maxAgeAttribution,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
 } from "./requestPairedProducerUtils.js";
@@ -820,7 +821,13 @@ export default function wrapProducer<
         publishCacheProduce({
           cache: cache.name,
           trigger: invocation.trigger,
-          requests: [{ resourceType, resourceId: req.id }],
+          requests: [
+            {
+              resourceType,
+              resourceId: req.id,
+              ...maxAgeAttribution(req.directives),
+            },
+          ],
           collapsedCallerCount: invocation.attachedCallerCount(),
           outcome,
           failedRequestCount: outcome === "error" ? 1 : 0,
@@ -902,6 +909,7 @@ export default function wrapProducer<
         resourceType,
         resourceId: id,
         collapsed,
+        ...maxAgeAttribution(directives),
         ...disposition,
       });
     };

@@ -340,6 +340,14 @@ export type CacheFetchMessage = Attribution & {
    * never bypassed.
    */
   collapsed: boolean;
+  /**
+   * The request's `maxAge` directive, in seconds. OMITTED when the caller set
+   * none, i.e. accepted any age the staleness policy allows. In the base (not
+   * the union) because it describes the request, so every disposition has it:
+   * comparing dispositions across `maxAge` values shows what a tighter or
+   * looser limit costs.
+   */
+  maxAge?: number;
 } & CacheFetchDisposition;
 
 /**
@@ -387,8 +395,17 @@ export type CacheProduceMessage = {
    * them. Length 1 except for bulk producers, whose batches MAY span resource
    * types -- so read each element's own `resourceType`; do not treat
    * `requests[0].resourceType` as the invocation's type.
+   *
+   * `maxAge` is the element's `maxAge` directive, in seconds, omitted when the
+   * caller set none. It holds for every caller the invocation served, not just
+   * the initiator: the collapse key includes the directives, so callers with
+   * different `maxAge` values never share an invocation.
    */
-  requests: readonly { resourceType: string; resourceId: string }[];
+  requests: readonly {
+    resourceType: string;
+    resourceId: string;
+    maxAge?: number;
+  }[];
   /**
    * Total logical callers this invocation served: the initiator plus every
    * rider that collapsed onto it (≥ 1; a background revalidation with no

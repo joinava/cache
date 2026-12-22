@@ -75,12 +75,15 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:a",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: false,
       });
       expectProduceMessage(capture.produce[0], {
         cache: name,
         trigger: "bypass",
-        requests: [{ resourceType: "site_day", resourceId: "site:a" }],
+        requests: [
+          { resourceType: "site_day", resourceId: "site:a", maxAge: 0 },
+        ],
         collapsedCallerCount: 1,
         outcome: "success",
       });
@@ -145,6 +148,7 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:a",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: false,
       });
     } finally {
@@ -192,6 +196,7 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:skewed",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: false,
       });
     } finally {
@@ -284,6 +289,7 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:a",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: false,
       });
     } finally {
@@ -421,7 +427,9 @@ describe("bypass requests skip the cache read (§6.3)", () => {
       expectProduceMessage(capture.produce[0], {
         cache: name,
         trigger: "bypass",
-        requests: [{ resourceType: "site_day", resourceId: "site:a" }],
+        requests: [
+          { resourceType: "site_day", resourceId: "site:a", maxAge: 0 },
+        ],
         collapsedCallerCount: 2,
         outcome: "success",
         minDurationMs: 50,
@@ -437,6 +445,7 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:a",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: false,
       });
       expectProducerPathFetch(fetches[1], {
@@ -445,6 +454,7 @@ describe("bypass requests skip the cache read (§6.3)", () => {
         resourceId: "site:a",
         disposition: "served-from-producer",
         directivesImpliedBypass: true,
+        maxAge: 0,
         collapsed: true,
       });
     } finally {

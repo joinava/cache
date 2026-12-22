@@ -1297,7 +1297,9 @@ describe("diagnostics channels (§6.5)", () => {
         expectProduceMessage(capture.produce[0], {
           cache: name,
           trigger: "bypass",
-          requests: [{ resourceType: "site_day", resourceId: "site:bypass" }],
+          requests: [
+            { resourceType: "site_day", resourceId: "site:bypass", maxAge: 0 },
+          ],
           collapsedCallerCount: 1,
           outcome: "success",
         });
@@ -2089,6 +2091,79 @@ describe("diagnostics channels (§6.5)", () => {
         });
         expect(capture.produce).to.have.lengthOf(1);
         expect(capture.storeEntry).to.have.lengthOf(1);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+  });
+
+  describe("maxAge on the fetch and produce channels", () => {
+    it("wrapProducer: a miss and a later hit both report the request's own maxAge; a request without one omits the key", async () => {
+      const { name, cache } = makeHarness("max-age-single");
+      const capture = captureChannels(name);
+      const getSite = wrapProducer(
+        { cache },
+        producerByIdType(cache.resourceTypes, {
+          site_day: async () => ({ content: "v", directives: freshFor100 }),
+        }),
+      );
+      try {
+        await getSite({ id: "site:a", directives: { maxAge: 60 } });
+        await waitUntil(() => capture.storeEntry.length === 1, "write lands");
+        await getSite({ id: "site:a", directives: { maxAge: 30 } });
+        await getSite({ id: "site:a" });
+
+        expect(
+          capture.fetch.map((m) => [m.disposition, m.maxAge]),
+        ).to.deep.equal([
+          ["served-from-producer", 60],
+          ["served-from-cache", 30],
+          ["served-from-cache", undefined],
+        ]);
+        expect(capture.fetch[2]).to.not.have.property("maxAge");
+        expect(capture.produce.map((m) => m.requests)).to.deep.equal([
+          [{ resourceType: "site_day", resourceId: "site:a", maxAge: 60 }],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("wrapBulkProducer: each element reports its own maxAge, even within one invocation", async () => {
+      const { name, cache } = makeHarness("max-age-bulk");
+      const capture = captureChannels(name);
+      const getBulk = wrapBulkProducer(
+        { cache },
+        bulkProducerByIdType(cache.resourceTypes, {
+          site_day: async (reqs) =>
+            reqs.map(() => ({ content: "v", directives: freshFor100 })),
+        }),
+      );
+      try {
+        await getBulk([
+          { id: "site:a", directives: { maxAge: 60 } },
+          { id: "site:b", directives: { maxAge: 900 } },
+          { id: "site:c" },
+        ]);
+        const expected = [
+          { resourceType: "site_day", resourceId: "site:a", maxAge: 60 },
+          { resourceType: "site_day", resourceId: "site:b", maxAge: 900 },
+          { resourceType: "site_day", resourceId: "site:c" },
+        ];
+        expect(capture.produce.map((m) => m.requests)).to.deep.equal([
+          expected,
+        ]);
+        expect(sortByResourceId(capture.fetch)).to.deep.equal(
+          expected.map((it) => ({
+            ...it,
+            cache: name,
+            collapsed: false,
+            disposition: "served-from-producer",
+            directivesImpliedBypass: false,
+          })),
+        );
       } finally {
         capture.stop();
         await cache.close();

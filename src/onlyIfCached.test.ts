@@ -93,6 +93,8 @@ const missMessage = (
   collapsed: false,
   disposition: "missed-on-only-if-cached",
   directivesImpliedBypass,
+  // Only `maxAge: 0` implies a bypass.
+  ...(directivesImpliedBypass && { maxAge: 0 }),
 });
 
 describe("onlyIfCached: wrapProducer", () => {

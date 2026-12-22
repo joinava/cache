@@ -26,6 +26,7 @@ import { normalizeVary } from "./normalization.js";
 import {
   completeRequest,
   isFailedPrimaryProducerResult,
+  maxAgeAttribution,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
 } from "./requestPairedProducerUtils.js";
@@ -338,6 +339,7 @@ export function wrapBulkProducer<
           requests: requestItems.map((it) => ({
             resourceType: it.resourceType,
             resourceId: it.req.id,
+            ...maxAgeAttribution(it.req.directives),
           })),
           collapsedCallerCount: invocation.attachedCallerCount(),
           outcome,
@@ -504,6 +506,7 @@ export function wrapBulkProducer<
             resourceType: resourceType,
             resourceId: req.id,
             collapsed,
+            ...maxAgeAttribution(finalRequest.directives),
             ...disposition,
           });
         },
