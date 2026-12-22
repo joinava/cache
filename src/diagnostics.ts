@@ -395,10 +395,10 @@ export type CacheProduceMessage = {
    * types -- so read each element's own `resourceType`; do not treat
    * `requests[0].resourceType` as the invocation's type.
    *
-   * `directives` are the directives sent for that element, or `{}` when none
-   * were sent. They hold for every caller that `collapsedCallerCount` counts,
-   * not only the initiator, because the collapse key includes each request's
-   * directives. Elements of one bulk batch can have different directives.
+   * `directives` are the ones the producer received for that element, or `{}`
+   * when the initiator sent none. Riders sent the same directives, because the
+   * collapse key includes them; each rider also reports its own on `fetch`.
+   * Elements of one bulk batch can have different directives.
    */
   requests: readonly {
     resourceType: string;
