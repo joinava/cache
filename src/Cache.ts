@@ -7,6 +7,7 @@ import {
   cacheStoreEntryChannel,
   publishCacheRead,
   publishCacheStoreEntry,
+  type StoreEntryCause,
 } from "./diagnostics.js";
 import type { ReadonlyConsumerRequest } from "./types/03_ConsumerRequest.js";
 import {
@@ -733,9 +734,14 @@ export default class Cache<
    *
    * Emits one `store-entry` diagnostics message PER entry passed to the
    * backing store (see `CACHE_STORE_ENTRY_CHANNEL_NAME`).
+   *
+   * @param causes - For the producer wrappers: what to report as each entry's
+   *   `cause` on its `store-entry` message, index-aligned with `data`. It has
+   *   no effect on what is stored. Direct callers omit it.
    */
   public async store(
     data: readonly ProducerResultResource<SpecOf<RT>, Validators, Params>[],
+    causes?: readonly StoreEntryCause[],
   ): Promise<readonly StoreEntryResult[]> {
     // Classify all entry ids up front -- any failure rejects before we
     // normalize, emit events, or persist anything.
@@ -809,6 +815,7 @@ export default class Cache<
         const i = retainedIndexes[j]!;
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         const { entry } = entriesWithTimes[i]!;
+        const cause = causes?.[i];
         publishCacheStoreEntry({
           cache: this.name,
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -817,6 +824,7 @@ export default class Cache<
           vary: entry.vary,
           validators: entry.validators,
           relationshipToExistingStoredData,
+          ...(cause !== undefined && { cause }),
         });
       });
     }

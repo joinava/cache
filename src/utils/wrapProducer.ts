@@ -49,6 +49,7 @@ import {
   isFailedPrimaryProducerResult,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
+  storeEntryCauses,
 } from "./requestPairedProducerUtils.js";
 import {
   assertUnreachable,
@@ -849,9 +850,17 @@ export default function wrapProducer<
           ? answer.supplementalResources
           : requestPairedProducerResultToResources(answer, req.id)
       ).map((resource) => ({ ...resource, date: resource.date ?? now }));
-      const stored = Promise.try(() => cache.store(resources)).then(() => {
-        logTrace(`successfully stored producer's response`);
-      });
+      const causes = storeEntryCauses(
+        invocation.trigger,
+        req.directives,
+        resources.length,
+        !isFailedPrimaryProducerResult(answer),
+      );
+      const stored = Promise.try(() => cache.store(resources, causes)).then(
+        () => {
+          logTrace(`successfully stored producer's response`);
+        },
+      );
       void stored.catch((error: unknown) => {
         logTrace(`error storing producer's response`, error);
       });

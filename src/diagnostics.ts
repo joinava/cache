@@ -443,6 +443,28 @@ export function publishCacheProduce(message: CacheProduceMessage): void {
 export const CACHE_STORE_ENTRY_CHANNEL_NAME = "@zingage/cache:store-entry";
 
 /**
+ * Why a producer wrapper wrote an entry: the producer invocation it came from,
+ * and the entry's part in that invocation's answer.
+ */
+export type StoreEntryCause = {
+  /** The invocation's trigger; see {@link CacheProduceMessage.trigger}. */
+  trigger: CacheProduceMessage["trigger"];
+  /**
+   * `"primary"` for the resource the request asked for, `"supplemental"` for
+   * one the producer returned alongside it. Kept apart because `trigger` and
+   * `maxAge` describe the REQUEST: nobody asked for a supplemental at that
+   * `maxAge`, so mixing the two would skew a "how often did a `maxAge: 0` read
+   * find a change" rate toward whatever the producer happens to bundle.
+   */
+  role: "primary" | "supplemental";
+  /**
+   * The request's `maxAge` directive, in seconds. OMITTED when the caller set
+   * none.
+   */
+  maxAge?: number;
+};
+
+/**
  * The message type published to the store-entry diagnostics channel.
  */
 export type CacheStoreEntryMessage = Attribution & {
@@ -466,6 +488,14 @@ export type CacheStoreEntryMessage = Attribution & {
    * the same variant and so was never persisted).
    */
   relationshipToExistingStoredData: StoreEntryRelationship | undefined;
+  /**
+   * The producer invocation behind this write, or OMITTED for a direct
+   * `Cache.store()` call, which has none. Read with
+   * `relationshipToExistingStoredData`, it answers whether a read that demanded
+   * fresh data needed it: `trigger: "bypass"` with `"unchanged"` is a
+   * `maxAge: 0` read whose stored copy was still right.
+   */
+  cause?: StoreEntryCause;
 };
 
 /**

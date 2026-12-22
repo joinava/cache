@@ -28,6 +28,7 @@ import {
   isFailedPrimaryProducerResult,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
+  storeEntryCauses,
 } from "./requestPairedProducerUtils.js";
 import {
   assertUnreachable,
@@ -383,14 +384,32 @@ export function wrapBulkProducer<
         publishProduce("error", reqs.length);
         throw error;
       }
+      // Pairs each resource with its cause while its request is still at hand:
+      // the flat list below no longer says which element a resource came from.
+      const withCauses = <Resource>(
+        resources: readonly Resource[],
+        req: CoveredRequest,
+        hasPrimary: boolean,
+      ) =>
+        zip2(
+          resources,
+          storeEntryCauses(
+            invocation.trigger,
+            req.directives,
+            resources.length,
+            hasPrimary,
+          ),
+        );
+
       // From here on, a failed primary's slot holds its error, so every later
       // step (the produce message's failed count, each caller's fallback or
       // error) treats it like an Error slot. Its supplementals are stored
       // with the other results' resources.
-      const failedPrimarySupplementals = answers.flatMap((answer) =>
-        isFailedPrimaryProducerResult(answer)
-          ? answer.supplementalResources
-          : [],
+      const failedPrimarySupplementals = zip2(answers, reqs).flatMap(
+        ([answer, req]) =>
+          isFailedPrimaryProducerResult(answer)
+            ? withCauses(answer.supplementalResources, req, false)
+            : [],
       );
       const requestPairedProducerResults: (LooseResult | ErrorType)[] =
         answers.map((answer) =>
@@ -401,18 +420,24 @@ export function wrapBulkProducer<
       // Extract all resources to store (main resources + supplemental resources),
       // but NOT requests that failed. A failed primary adds only its
       // supplementals.
-      const resourcesToStore = [
+      const resourcesWithCauses = [
         ...zip2(requestPairedProducerResults, reqs).flatMap(([result, req]) =>
           result instanceof Error
             ? []
-            : requestPairedProducerResultToResources<
-                SpecOf<RT>,
-                Validators,
-                Params
-              >(result, req.id),
+            : withCauses(
+                requestPairedProducerResultToResources<
+                  SpecOf<RT>,
+                  Validators,
+                  Params
+                >(result, req.id),
+                req,
+                true,
+              ),
         ),
         ...failedPrimarySupplementals,
       ];
+      const resourcesToStore = resourcesWithCauses.map(([it]) => it);
+      const causes = resourcesWithCauses.map(([, cause]) => cause);
 
       logTrace(`attempting to store resources from bulk producer response`, {
         resourcesToStore,
@@ -421,7 +446,7 @@ export function wrapBulkProducer<
       const stored = (
         resourcesToStore.length === 0
           ? Promise.resolve()
-          : Promise.try(() => cache.store(resourcesToStore))
+          : Promise.try(() => cache.store(resourcesToStore, causes))
       ).then(() => undefined);
       void stored.catch((error: unknown) => {
         logTrace(`error storing bulk producer's response`, error);

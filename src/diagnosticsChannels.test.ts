@@ -721,6 +721,7 @@ describe("diagnostics channels (§6.5)", () => {
           vary: {},
           validators: {},
           relationshipToExistingStoredData: undefined,
+          cause: { trigger: "revalidation", role: "primary" },
         });
         const after = await getSite({ id: "site:a" });
         expect(after.content).to.equal("fresh-v2");
@@ -2156,8 +2157,8 @@ describe("diagnostics channels (§6.5)", () => {
             relationshipToExistingStoredData: "changed",
           },
         ]);
-        // The StoreOrigin concept was cut: the message has no initiator field.
-        expect(capture.storeEntry[0]).to.not.have.property("origin");
+        // No producer invocation is behind a direct `Cache.store()` call.
+        expect(capture.storeEntry[0]).to.not.have.property("cause");
       } finally {
         capture.stop();
         await cache.close();
@@ -2198,6 +2199,104 @@ describe("diagnostics channels (§6.5)", () => {
             validators: { rowVersion: 1 },
             relationshipToExistingStoredData: "is-new",
           },
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("cause ties a maxAge: 0 read to whether its data had changed", async () => {
+      const { name, cache } = makeHarness("store-entry-cause-bypass");
+      const capture = captureChannels(name);
+      const contents = ["v1", "v1", "v2"];
+      const getSite = wrapProducer(
+        { cache },
+        producerByIdType(cache.resourceTypes, {
+          site_day: async () => {
+            const content = contents.shift() ?? "exhausted";
+            return {
+              content,
+              validators: { contentHash: content },
+              directives: freshFor100,
+            };
+          },
+        }),
+      );
+      const readAndStore = async (directives: { maxAge: number }) => {
+        const expectedCount = capture.storeEntry.length + 1;
+        await getSite({ id: "site:a", directives });
+        await waitUntil(
+          () => capture.storeEntry.length === expectedCount,
+          "write lands",
+        );
+      };
+      try {
+        await readAndStore({ maxAge: 60 });
+        await readAndStore({ maxAge: 0 });
+        await readAndStore({ maxAge: 0 });
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            m.cause,
+          ]),
+        ).to.deep.equal([
+          ["is-new", { trigger: "miss", role: "primary", maxAge: 60 }],
+          ["unchanged", { trigger: "bypass", role: "primary", maxAge: 0 }],
+          ["changed", { trigger: "bypass", role: "primary", maxAge: 0 }],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("wrapBulkProducer: every entry's cause carries its OWN request's maxAge, including a failed primary's supplementals", async () => {
+      const { name, cache } = makeHarness("store-entry-cause-bulk");
+      const capture = captureChannels(name);
+      const supplemental = (id: `biz:${string}`) => ({
+        id,
+        content: "slice",
+        directives: freshFor100,
+      });
+      const getBulk = wrapBulkProducer(
+        { cache },
+        bulkProducerByIdType(cache.resourceTypes, {
+          site_day: async (reqs) =>
+            reqs.map((req) =>
+              req.id === "site:failed"
+                ? {
+                    error: new Error("primary failed"),
+                    supplementalResources: [supplemental("biz:of-failed")],
+                  }
+                : {
+                    content: "site",
+                    directives: freshFor100,
+                    supplementalResources: [supplemental("biz:of-ok")],
+                  },
+            ),
+        }),
+      );
+      try {
+        // The failed element comes first: its supplementals are stored last, so
+        // pairing causes by position in the batch would mislabel both.
+        await getBulk([
+          { id: "site:failed", directives: { maxAge: 900 } },
+          { id: "site:ok", directives: { maxAge: 60 } },
+        ]);
+        await waitUntil(() => capture.storeEntry.length === 3, "writes land");
+        expect(
+          sortByResourceId(capture.storeEntry).map((m) => [
+            m.resourceId,
+            m.cause,
+          ]),
+        ).to.deep.equal([
+          [
+            "biz:of-failed",
+            { trigger: "miss", role: "supplemental", maxAge: 900 },
+          ],
+          ["biz:of-ok", { trigger: "miss", role: "supplemental", maxAge: 60 }],
+          ["site:ok", { trigger: "miss", role: "primary", maxAge: 60 }],
         ]);
       } finally {
         capture.stop();
@@ -2276,6 +2375,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h-b1" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "supplemental" },
           },
           {
             cache: name,
@@ -2284,6 +2384,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h-b2" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "supplemental" },
           },
           {
             cache: name,
@@ -2292,6 +2393,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h-site" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "primary" },
           },
         ]);
       } finally {
@@ -2422,6 +2524,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h-biz:B1" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "supplemental" },
           },
           {
             cache: name,
@@ -2430,6 +2533,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h-biz:B2" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "supplemental" },
           },
           {
             cache: name,
@@ -2438,6 +2542,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary: {},
             validators: { contentHash: "h1" },
             relationshipToExistingStoredData: "is-new",
+            cause: { trigger: "miss", role: "primary" },
           },
         ]);
         const t0Fetches = capture.fetch.toSorted(

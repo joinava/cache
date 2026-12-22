@@ -102,6 +102,7 @@ export {
   CACHE_STORE_ENTRY_CHANNEL_NAME,
   cacheStoreEntryChannel,
   type CacheStoreEntryMessage,
+  type StoreEntryCause,
   type TypedChannel,
 } from "./diagnostics.js";
 

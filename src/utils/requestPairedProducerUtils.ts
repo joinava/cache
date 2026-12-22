@@ -12,6 +12,7 @@ import type {
   Vary,
   PartialReadonlyConsumerRequest,
 } from "../types/index.js";
+import type { StoreEntryCause } from "../diagnostics.js";
 import { normalizeProducerResultResource } from "./normalization.js";
 
 /**
@@ -26,6 +27,17 @@ export function completeRequest<Params extends AnyParams, Id extends string>(
     directives = {} satisfies ConsumerDirectives as ReadonlyDeep<ConsumerDirectives>,
   } = req;
   return { id, params, directives };
+}
+
+/**
+ * The `maxAge` field of a diagnostics message: present exactly when the
+ * request's directives set one, so "no age limit" is never published as
+ * `maxAge: undefined`.
+ */
+export function maxAgeAttribution(
+  directives: ReadonlyDeep<ConsumerDirectives>,
+): { maxAge?: number } {
+  return directives.maxAge === undefined ? {} : { maxAge: directives.maxAge };
 }
 
 /**
@@ -100,6 +112,29 @@ export function requestPairedProducerResultToResources<
       Params
     >[]),
   ];
+}
+
+/**
+ * The {@link StoreEntryCause} of each resource one producer answer contributes
+ * to a `cache.store()` call, index-aligned with those resources. The primary,
+ * when the answer has one, comes first (see
+ * {@link requestPairedProducerResultToResources}); a failed primary contributes
+ * only supplementals.
+ */
+export function storeEntryCauses(
+  trigger: StoreEntryCause["trigger"],
+  directives: ReadonlyDeep<ConsumerDirectives>,
+  resourceCount: number,
+  hasPrimary: boolean,
+): StoreEntryCause[] {
+  const request = { trigger, ...maxAgeAttribution(directives) };
+  // Shared across entries: an answer can carry hundreds of supplementals, and
+  // this runs whether or not anyone subscribes to the channel.
+  const primary: StoreEntryCause = { ...request, role: "primary" };
+  const supplemental: StoreEntryCause = { ...request, role: "supplemental" };
+  return Array.from({ length: resourceCount }, (_, i) =>
+    hasPrimary && i === 0 ? primary : supplemental,
+  );
 }
 
 /**
