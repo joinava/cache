@@ -16,7 +16,10 @@ import type {
   NormalizedVary,
 } from "../../types/index.js";
 import type { StoreEntryResult } from "../../types/06_Store.js";
-import { validatorsEqual } from "../../utils/normalizedProducerResultResourceHelpers.js";
+import {
+  birthDate,
+  validatorsEqual,
+} from "../../utils/normalizedProducerResultResourceHelpers.js";
 import {
   variantMatchesRequest,
   type VariantKey,
@@ -425,14 +428,18 @@ function relationshipForStoredEntry(
     return { relationshipToExistingStoredData: "is-new" };
   }
 
-  const existingValidators = jsonParse(existing.entry).validators;
+  const existingEntry = jsonParse(existing.entry);
   return {
     relationshipToExistingStoredData: validatorsEqual(
-      existingValidators,
+      existingEntry.validators,
       newValidators,
     )
       ? "unchanged"
       : "changed",
+    existingStoredDataBirthDate: birthDate({
+      date: new Date(existingEntry.date),
+      initialAge: existingEntry.initialAge,
+    }),
   };
 }
 

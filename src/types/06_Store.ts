@@ -60,6 +60,15 @@ export type StoreEntryResult = {
    * entry has empty validators (no validators => nothing to compare on).
    */
   readonly relationshipToExistingStoredData?: StoreEntryRelationship;
+  /**
+   * The birth date (see entryUtils.birthDate) of the stored entry that the
+   * incoming entry was compared with. Set it whenever
+   * `relationshipToExistingStoredData` is "unchanged" or "changed"; otherwise
+   * no entry was compared, so omit it. `Cache` derives the `store-entry`
+   * message's `ageOfExistingStoredData` from it. Optional because a store
+   * written before this field existed doesn't return it.
+   */
+  readonly existingStoredDataBirthDate?: Date;
 };
 
 /**

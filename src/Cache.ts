@@ -804,11 +804,12 @@ export default class Cache<
     // construction. Hence the subscriber test around the whole loop rather
     // than inside it.
     if (cacheStoreEntryChannel.hasSubscribers) {
-      retainedResults.forEach(({ relationshipToExistingStoredData }, j) => {
+      retainedResults.forEach((result, j) => {
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         const i = retainedIndexes[j]!;
         // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
         const { entry } = entriesWithTimes[i]!;
+        const { existingStoredDataBirthDate } = result;
         publishCacheStoreEntry({
           cache: this.name,
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
@@ -816,7 +817,14 @@ export default class Cache<
           resourceId: entry.id,
           vary: entry.vary,
           validators: entry.validators,
-          relationshipToExistingStoredData,
+          relationshipToExistingStoredData:
+            result.relationshipToExistingStoredData,
+          ...(existingStoredDataBirthDate !== undefined && {
+            ageOfExistingStoredData:
+              (entryUtils.birthDate(entry).valueOf() -
+                existingStoredDataBirthDate.valueOf()) /
+              1000,
+          }),
         });
       });
     }

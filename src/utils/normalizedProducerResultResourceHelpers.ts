@@ -26,7 +26,9 @@ type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<
  * was created, if the NormalizedProducerResultResource was created by a cache
  * that had already been holding the origin's result for some time.
  */
-export function birthDate(it: AnyNormalizedProducerResultResource) {
+export function birthDate(
+  it: Pick<AnyNormalizedProducerResultResource, "date" | "initialAge">,
+) {
   return new Date(it.date.valueOf() - it.initialAge * 1000);
 }
 

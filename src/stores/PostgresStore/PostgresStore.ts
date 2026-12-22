@@ -233,6 +233,12 @@ function varyMatchesParamsSql(
   ))`;
 }
 
+/** What change detection needs from the entry a write replaces. */
+type ExistingStoredData = {
+  readonly validators: Partial<AnyValidators>;
+  readonly birthDate: Date;
+};
+
 /**
  * This class implements a store for cache entries, backed by Postgres. For
  * details on each method, see the Store interface.
@@ -554,6 +560,9 @@ export default class PostgresStore<
       resource_id: string;
       vary: Readonly<NormalizedVary<Params>>;
       validators: Partial<Validators>;
+      // In its serialized (ISO string) form, like the rest of the jsonb entry.
+      date: string;
+      initial_age: number;
     };
     const readOldAndUpsert = (batch: typeof rows) =>
       this.db
@@ -570,6 +579,8 @@ export default class PostgresStore<
               "resource_id",
               "vary",
               sql<Partial<Validators>>`${eb.ref("entry")} -> 'validators'`.as("validators"),
+              sql<string>`${eb.ref("entry")} -> 'date'`.as("date"),
+              sql<number>`${eb.ref("entry")} -> 'initialAge'`.as("initial_age"),
             ]),
         )
         .with("upsert", (db) =>
@@ -608,12 +619,15 @@ export default class PostgresStore<
     // A concurrent writer may still commit between that snapshot
     // and an upsert, so this metadata remains approximate under same-slot races.
     // Build comparison metadata after the transaction releases its connection.
-    const oldValidatorsBySlot = new Map<string, Partial<Validators>>();
+    const oldBySlot = new Map<string, ExistingStoredData>();
     await timeSlicedForEach(oldRows, (row) => {
-      oldValidatorsBySlot.set(
-        this.slotKey({ id: row.resource_id, vary: row.vary }),
-        row.validators,
-      );
+      oldBySlot.set(this.slotKey({ id: row.resource_id, vary: row.vary }), {
+        validators: row.validators,
+        birthDate: entryUtils.birthDate({
+          date: new Date(row.date),
+          initialAge: row.initial_age,
+        }),
+      });
     });
 
     // Map back onto the full input order; every input that isn't a winner (a
@@ -624,7 +638,7 @@ export default class PostgresStore<
     await timeSlicedForEach(deduped, ({ it, originalIndex }) => {
       results[originalIndex] = this.#relationshipToExisting(
         it.entry,
-        oldValidatorsBySlot,
+        oldBySlot,
       );
     });
     return results;
@@ -729,12 +743,12 @@ export default class PostgresStore<
   }
 
   /**
-   * How an incoming entry's validators relate to the slot's pre-call validators.
+   * How an incoming entry's validators relate to the slot's pre-call entry.
    * Empty incoming validators are omitted; a slot absent from the map is is-new.
    */
   #relationshipToExisting(
     entry: Entry<Spec, Validators, Params>,
-    oldValidatorsBySlot: ReadonlyMap<string, Partial<AnyValidators>>,
+    oldBySlot: ReadonlyMap<string, ExistingStoredData>,
   ): StoreEntryResult {
     // The old side comes back from jsonb and so is already in JSON-serialized
     // form; normalize the raw in-memory incoming side to match, so both the
@@ -744,14 +758,18 @@ export default class PostgresStore<
     if (Object.keys(newValidators).length === 0) {
       return {};
     }
-    const old = oldValidatorsBySlot.get(this.slotKey(entry));
+    const old = oldBySlot.get(this.slotKey(entry));
     if (old === undefined) {
       return { relationshipToExistingStoredData: "is-new" };
     }
     return {
-      relationshipToExistingStoredData: validatorsEqual(old, newValidators)
+      relationshipToExistingStoredData: validatorsEqual(
+        old.validators,
+        newValidators,
+      )
         ? "unchanged"
         : "changed",
+      existingStoredDataBirthDate: old.birthDate,
     };
   }
 

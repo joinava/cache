@@ -488,6 +488,62 @@ function defineChangeDetectionConformance(
     });
   });
 
+  // -- Birth date of the compared entry --------------------------------------
+
+  it("reports the compared entry's birth date (date minus initialAge) exactly when it compared one", async () => {
+    await withStore(createFixture, async (store) => {
+      const storeOne = async (
+        id: string,
+        etag: string | undefined,
+        opts: { date: Date; initialAge?: number },
+      ) => {
+        const [result] = await store.store([
+          {
+            entry: makeEntry(id, "v", varyOnFormat, {
+              ...opts,
+              validators: etag === undefined ? {} : { etag },
+            }),
+            maxStoreForSeconds: 60,
+          },
+        ]);
+        return result;
+      };
+
+      assert.deepEqual(
+        await storeOne("id", "1", {
+          date: new Date("2024-01-01T00:01:00.000Z"),
+          initialAge: 59.5,
+        }),
+        { relationshipToExistingStoredData: "is-new" },
+      );
+      assert.deepEqual(
+        await storeOne("id", "1", {
+          date: new Date("2024-01-02T00:00:00.000Z"),
+        }),
+        {
+          relationshipToExistingStoredData: "unchanged",
+          existingStoredDataBirthDate: new Date("2024-01-01T00:00:00.500Z"),
+        },
+      );
+      // Now compared with the second write, not the first.
+      assert.deepEqual(
+        await storeOne("id", "2", {
+          date: new Date("2024-01-03T00:00:00.000Z"),
+        }),
+        {
+          relationshipToExistingStoredData: "changed",
+          existingStoredDataBirthDate: new Date("2024-01-02T00:00:00.000Z"),
+        },
+      );
+      assert.deepEqual(
+        await storeOne("id", undefined, {
+          date: new Date("2024-01-04T00:00:00.000Z"),
+        }),
+        {},
+      );
+    });
+  });
+
   // -- Result array is parallel to input (length + order), mixed batch -------
 
   it("returns a result array parallel to the input entries for a mixed batch", async () => {

@@ -493,6 +493,22 @@ export type CacheStoreEntryMessage = Attribution & {
    * the same variant and so was never persisted).
    */
   relationshipToExistingStoredData: StoreEntryRelationship | undefined;
+  /**
+   * How old the compared stored data was, in seconds, when the new data was
+   * generated: the time between the two birth dates. With
+   * `relationshipToExistingStoredData`, it answers how often data changes
+   * within a given age, i.e. how often a `maxAge` of that age would have served
+   * outdated content.
+   *
+   * Measured to the new entry's birth date rather than to the time of the
+   * write, so that a slow store or a producer that is itself a cache doesn't
+   * inflate it. NEGATIVE when the write put older data over newer data.
+   *
+   * OMITTED unless the relationship is `"unchanged"` or `"changed"`: otherwise
+   * nothing was compared. Also omitted if the store doesn't report the birth
+   * date (see `StoreEntryResult.existingStoredDataBirthDate`).
+   */
+  ageOfExistingStoredData?: number;
 };
 
 /**

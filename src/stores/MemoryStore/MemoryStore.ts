@@ -309,6 +309,7 @@ export default class MemoryStore<
       )
         ? "unchanged"
         : "changed",
+      existingStoredDataBirthDate: birthDate(existing[0]),
     };
   }
 
