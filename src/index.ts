@@ -101,6 +101,7 @@ export {
   type CacheReadMessage,
   CACHE_STORE_ENTRY_CHANNEL_NAME,
   cacheStoreEntryChannel,
+  type CacheStoreEntryComparison,
   type CacheStoreEntryMessage,
   type TypedChannel,
 } from "./diagnostics.js";

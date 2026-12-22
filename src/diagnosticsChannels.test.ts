@@ -34,8 +34,10 @@ import {
   type CacheFetchMessage,
   type CacheProduceMessage,
   type CacheReadMessage,
+  type CacheStoreEntryComparison,
   type CacheStoreEntryMessage,
   type ResourceTypes,
+  type StoreEntryResult,
 } from "./index.js";
 import wrapProducer from "./utils/wrapProducer.js";
 
@@ -2183,6 +2185,7 @@ describe("diagnostics channels (§6.5)", () => {
       const { name, cache } = makeHarness("store-entry-basic");
       const capture = captureChannels(name);
       const vary = { someParam: "someValue" };
+      const base = Date.now();
       try {
         await cache.store([
           {
@@ -2191,6 +2194,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v1",
             validators: { contentHash: "a" },
             directives: freshFor100,
+            date: new Date(base - 20_000),
           },
         ]);
         await cache.store([
@@ -2200,6 +2204,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v1",
             validators: { contentHash: "a" },
             directives: freshFor100,
+            date: new Date(base - 10_000),
           },
         ]);
         await cache.store([
@@ -2209,6 +2214,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v2",
             validators: { contentHash: "b" },
             directives: freshFor100,
+            date: new Date(base),
           },
         ]);
 
@@ -2228,6 +2234,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary,
             validators: { contentHash: "a" },
             relationshipToExistingStoredData: "unchanged",
+            ageOfExistingStoredData: 10,
           },
           {
             cache: name,
@@ -2236,10 +2243,129 @@ describe("diagnostics channels (§6.5)", () => {
             vary,
             validators: { contentHash: "b" },
             relationshipToExistingStoredData: "changed",
+            ageOfExistingStoredData: 10,
           },
         ]);
         // The StoreOrigin concept was cut: the message has no initiator field.
         expect(capture.storeEntry[0]).to.not.have.property("origin");
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("ageOfExistingStoredData is the time between the two birth dates, negative when older data overwrites newer", async () => {
+      const { name, cache } = makeHarness("store-entry-age");
+      const capture = captureChannels(name);
+      const storeAt = async (contentHash: string, date: Date, initialAge = 0) =>
+        cache.store([
+          {
+            id: "site:a",
+            content: contentHash,
+            validators: { contentHash },
+            directives: freshFor100,
+            date,
+            initialAge,
+          },
+        ]);
+      const base = Date.now();
+      const at = (seconds: number) => new Date(base + seconds * 1000);
+      try {
+        await storeAt("a", at(-30));
+        // Born at -40: its producer had already held it for 40 seconds.
+        await storeAt("b", at(0), 40);
+        await storeAt("b", at(0));
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            m.ageOfExistingStoredData,
+          ]),
+        ).to.deep.equal([
+          ["is-new", undefined],
+          ["changed", -10],
+          ["unchanged", 40],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("ageOfExistingStoredData is omitted when either entry's birth date is invalid", async () => {
+      const { name, cache } = makeHarness("store-entry-age-invalid");
+      const capture = captureChannels(name);
+      try {
+        // Each NaN makes two comparisons unmeasurable: as the new entry, then
+        // as the stored one.
+        for (const initialAge of [0, NaN, 0, 0]) {
+          await cache.store([
+            {
+              id: "site:a",
+              content: "v",
+              validators: { contentHash: "v" },
+              directives: freshFor100,
+              initialAge,
+            },
+          ]);
+        }
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            "ageOfExistingStoredData" in m,
+          ]),
+        ).to.deep.equal([
+          ["is-new", false],
+          ["unchanged", false],
+          ["unchanged", false],
+          ["unchanged", true],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("the types allow an age or birth date only beside a comparison", () => {
+      const compared: StoreEntryResult = {
+        relationshipToExistingStoredData: "changed",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const isNew: StoreEntryResult = {
+        relationshipToExistingStoredData: "is-new",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- no relationship, so nothing was compared
+      const notCompared: StoreEntryResult = {
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const message: CacheStoreEntryComparison = {
+        relationshipToExistingStoredData: "is-new",
+        ageOfExistingStoredData: 1,
+      };
+      void [compared, isNew, notCompared, message];
+    });
+
+    it("ageOfExistingStoredData is omitted when the store doesn't report a birth date", async () => {
+      const { name, store, cache } = makeHarness("store-entry-age-unreported");
+      const capture = captureChannels(name);
+      mock.method(store, "store", async () => [
+        { relationshipToExistingStoredData: "changed" as const },
+      ]);
+      try {
+        await cache.store([
+          {
+            id: "site:a",
+            content: "v",
+            validators: { contentHash: "v" },
+            directives: freshFor100,
+          },
+        ]);
+        expect(capture.storeEntry).to.have.lengthOf(1);
+        expect(capture.storeEntry[0]).to.not.have.property(
+          "ageOfExistingStoredData",
+        );
       } finally {
         capture.stop();
         await cache.close();

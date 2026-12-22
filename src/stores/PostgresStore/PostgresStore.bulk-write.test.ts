@@ -269,9 +269,11 @@ describe(
         assert.equal(progress.interfered, true);
         assert.deepEqual(results[1_500], {
           relationshipToExistingStoredData: "changed",
+          existingStoredDataBirthDate: new Date(1_000),
         });
         assert.deepEqual(results[0], {
           relationshipToExistingStoredData: "changed",
+          existingStoredDataBirthDate: new Date(1_000),
         });
         const stored = await f.store.get(
           lateId,

@@ -36,8 +36,9 @@ import type {
 import type { Bind2 } from "../../types/utils.js";
 import { restoreInfinityInDirectives } from "../../utils/normalization.js";
 import {
+  compareWithStored,
+  type StoredEntryForComparison,
   validatorsAsStored,
-  validatorsEqual,
 } from "../../utils/normalizedProducerResultResourceHelpers.js";
 import {
   defaultLoggersByComponent,
@@ -553,12 +554,18 @@ export default class PostgresStore<
     type OldRow = {
       resource_id: string;
       vary: Readonly<NormalizedVary<Params>>;
-      validators: Partial<Validators>;
-    };
+    } & StoredEntryForComparison;
     const readOldAndUpsert = (batch: typeof rows) =>
       this.db
         .with("old", (db) =>
-          db.selectFrom(this.tableName)
+          db.selectFrom([
+            this.tableName,
+            // One function call instead of one `entry -> 'key'` per field:
+            // Postgres decompresses a large entry again for every `->`.
+            sql<StoredEntryForComparison>`jsonb_to_record(${sql.ref("entry")})`.as<"old_entry">(
+              sql`old_entry(validators jsonb, "date" text, "initialAge" float8)`,
+            ),
+          ])
             .where((eb) => eb.or(batch.map((row) => eb.and([
               eb("resource_id", "=", row.resource_id),
               eb("vary", "=", sql<Readonly<NormalizedVary<Params>>>`${row.vary}::jsonb`),
@@ -566,10 +573,12 @@ export default class PostgresStore<
             // An expired row is not live, so the new entry is compared as
             // "is-new". The upsert below replaces the expired row.
             .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
-            .select((eb) => [
+            .select([
               "resource_id",
               "vary",
-              sql<Partial<Validators>>`${eb.ref("entry")} -> 'validators'`.as("validators"),
+              "old_entry.validators",
+              "old_entry.date",
+              "old_entry.initialAge",
             ]),
         )
         .with("upsert", (db) =>
@@ -608,11 +617,11 @@ export default class PostgresStore<
     // A concurrent writer may still commit between that snapshot
     // and an upsert, so this metadata remains approximate under same-slot races.
     // Build comparison metadata after the transaction releases its connection.
-    const oldValidatorsBySlot = new Map<string, Partial<Validators>>();
+    const oldBySlot = new Map<string, StoredEntryForComparison>();
     await timeSlicedForEach(oldRows, (row) => {
-      oldValidatorsBySlot.set(
+      oldBySlot.set(
         this.slotKey({ id: row.resource_id, vary: row.vary }),
-        row.validators,
+        row,
       );
     });
 
@@ -624,7 +633,7 @@ export default class PostgresStore<
     await timeSlicedForEach(deduped, ({ it, originalIndex }) => {
       results[originalIndex] = this.#relationshipToExisting(
         it.entry,
-        oldValidatorsBySlot,
+        oldBySlot,
       );
     });
     return results;
@@ -729,12 +738,12 @@ export default class PostgresStore<
   }
 
   /**
-   * How an incoming entry's validators relate to the slot's pre-call validators.
-   * Empty incoming validators are omitted; a slot absent from the map is is-new.
+   * How an incoming entry relates to the slot's pre-call entry. Returns `{}`
+   * when the incoming validators are empty; a slot absent from the map is is-new.
    */
   #relationshipToExisting(
     entry: Entry<Spec, Validators, Params>,
-    oldValidatorsBySlot: ReadonlyMap<string, Partial<AnyValidators>>,
+    oldBySlot: ReadonlyMap<string, StoredEntryForComparison>,
   ): StoreEntryResult {
     // The old side comes back from jsonb and so is already in JSON-serialized
     // form; normalize the raw in-memory incoming side to match, so both the
@@ -744,15 +753,11 @@ export default class PostgresStore<
     if (Object.keys(newValidators).length === 0) {
       return {};
     }
-    const old = oldValidatorsBySlot.get(this.slotKey(entry));
+    const old = oldBySlot.get(this.slotKey(entry));
     if (old === undefined) {
       return { relationshipToExistingStoredData: "is-new" };
     }
-    return {
-      relationshipToExistingStoredData: validatorsEqual(old, newValidators)
-        ? "unchanged"
-        : "changed",
-    };
+    return compareWithStored(newValidators, old);
   }
 
   async delete(id: Spec["id"]): Promise<void> {

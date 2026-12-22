@@ -54,13 +54,36 @@ export type StoreEntryInput<
  */
 export type StoreEntryRelationship = "unchanged" | "changed" | "is-new";
 
-export type StoreEntryResult = {
-  /**
-   * Omitted when the store did not perform the check, OR when the incoming
-   * entry has empty validators (no validators => nothing to compare on).
-   */
-  readonly relationshipToExistingStoredData?: StoreEntryRelationship;
-};
+/**
+ * What a store reports about one entry passed to `Store.store()`. A union, so
+ * that only a result that compared two entries can carry the birth date of the
+ * one it compared with.
+ */
+export type StoreEntryResult =
+  | {
+      /**
+       * Omitted when the store did not perform the check, OR when the incoming
+       * entry has empty validators (no validators => nothing to compare on).
+       */
+      readonly relationshipToExistingStoredData?: "is-new" | undefined;
+      /** No stored entry was compared, so there is no birth date to report. */
+      readonly existingStoredDataBirthDate?: undefined;
+    }
+  | {
+      readonly relationshipToExistingStoredData: Exclude<
+        StoreEntryRelationship,
+        "is-new"
+      >;
+      /**
+       * The birth date (see entryUtils.birthDate) of the stored entry that the
+       * incoming entry was compared with. The store must report it because the
+       * write usually replaces that entry, so `Cache` can't read it afterwards.
+       * `Cache` derives the `store-entry` message's `ageOfExistingStoredData`
+       * from it. Omitted when that entry's `date` or `initialAge` is unusable,
+       * and by stores written before this field existed.
+       */
+      readonly existingStoredDataBirthDate?: Date;
+    };
 
 /**
  * This interfaces defines the methods that must be supported by "stores",

@@ -12,6 +12,7 @@ import type {
   NormalizedProducerMaxStale,
   NormalizedProducerResultResource,
 } from "../types/06_Normalization.js";
+import type { StoreEntryResult } from "../types/06_Store.js";
 import { normalizeConsumerMaxStale } from "./normalization.js";
 
 type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<
@@ -26,7 +27,9 @@ type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<
  * was created, if the NormalizedProducerResultResource was created by a cache
  * that had already been holding the origin's result for some time.
  */
-export function birthDate(it: AnyNormalizedProducerResultResource) {
+export function birthDate(
+  it: Pick<AnyNormalizedProducerResultResource, "date" | "initialAge">,
+) {
   return new Date(it.date.valueOf() - it.initialAge * 1000);
 }
 
@@ -34,7 +37,10 @@ export function birthDate(it: AnyNormalizedProducerResultResource) {
  * Returns the amount of time between the time when the resource was generated
  * _at the origin_ and the provided date.
  */
-export function age(it: AnyNormalizedProducerResultResource, at: Date) {
+export function age(
+  it: Pick<AnyNormalizedProducerResultResource, "date" | "initialAge">,
+  at: Date,
+) {
   return (at.valueOf() - birthDate(it).valueOf()) / 1000;
 }
 
@@ -103,6 +109,49 @@ export function validatorsEqual(
   b: Partial<AnyValidators>,
 ): boolean {
   return isEqual(a, b);
+}
+
+/**
+ * The fields of a stored entry that {@link compareWithStored} reads, as the
+ * store holds them. The time fields allow `null` because JSON turns a NaN or
+ * infinite `initialAge`, and an invalid `date`, into `null`.
+ */
+export type StoredEntryForComparison = {
+  readonly validators: Partial<AnyValidators>;
+  readonly date: Date | string | null;
+  readonly initialAge: number | null;
+};
+
+/**
+ * What a store reports when it writes an entry with non-empty validators over
+ * `stored`. Shared by every store, so that they agree on the comparison and on
+ * when the stored entry's birth date is unknown: it is omitted if a producer
+ * gave an unusable `date` or `initialAge`, since reading a serialized `null`
+ * back as 1970 or 0 would give a plausible but wrong age.
+ *
+ * As for {@link validatorsEqual}, both validators must be in their
+ * JSON-serialized form.
+ */
+export function compareWithStored(
+  newValidators: Partial<AnyValidators>,
+  stored: StoredEntryForComparison,
+): StoreEntryResult {
+  const relationshipToExistingStoredData = validatorsEqual(
+    stored.validators,
+    newValidators,
+  )
+    ? "unchanged"
+    : "changed";
+  if (stored.date === null || stored.initialAge === null) {
+    return { relationshipToExistingStoredData };
+  }
+  const existingStoredDataBirthDate = birthDate({
+    date: new Date(stored.date),
+    initialAge: stored.initialAge,
+  });
+  return Number.isNaN(existingStoredDataBirthDate.valueOf())
+    ? { relationshipToExistingStoredData }
+    : { relationshipToExistingStoredData, existingStoredDataBirthDate };
 }
 
 /**
