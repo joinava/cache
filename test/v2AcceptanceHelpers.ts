@@ -304,7 +304,12 @@ export function expectCachePathFetch(
   },
 ): void {
   assert.ok(msg, "expected a cache-path fetch message, got none");
-  expect(msg).to.deep.equal({ directives: {}, ...expected });
+  // `age` depends on when the serve happened, so only its presence is checked
+  // here. Tests about its value assert it themselves.
+  const { age, ...rest } = msg;
+  expect(age).to.be.a("number");
+  expect(Number.isFinite(age)).to.equal(true);
+  expect(rest).to.deep.equal({ directives: {}, ...expected });
 }
 
 /**

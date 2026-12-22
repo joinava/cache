@@ -42,6 +42,7 @@ import { PendingResources } from "./pendingResources.js";
 import {
   classifyCacheEntries,
   mergeCacheLookups,
+  servedEntryAttribution,
   type CacheLookupResult,
 } from "./cacheHelpers.js";
 import {
@@ -986,7 +987,7 @@ export default function wrapProducer<
           });
           publishFetch(attached.rode, {
             disposition: "served-stale-after-error",
-            vary: usableIfError.vary,
+            ...servedEntryAttribution(usableIfError),
           });
           notifyStore(
             storePromisesForEntry(usableIfError),
@@ -1091,7 +1092,7 @@ export default function wrapProducer<
     if (usable) {
       publishFetch(false, {
         disposition: "served-from-cache",
-        vary: usable.vary,
+        ...servedEntryAttribution(usable),
       });
       notifyStore(storePromisesForEntry(usable), callOptions?.onStore);
       return usable;
@@ -1152,7 +1153,7 @@ export default function wrapProducer<
       });
       publishFetch(false, {
         disposition: "served-stale-while-revalidating",
-        vary: usableWhileRevalidate.vary,
+        ...servedEntryAttribution(usableWhileRevalidate),
       });
       notifyStore(
         storePromisesForEntry(usableWhileRevalidate),

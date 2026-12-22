@@ -232,9 +232,9 @@ export const CACHE_FETCH_CHANNEL_NAME = "@zingage/cache:fetch";
  *
  * Note that publishers OMIT `directivesImpliedBypass` on the cache-read branch
  * rather than publishing it as `false`; it is typed `?: false` there so
- * subscribers can still read the property uniformly across the union. `vary` is the mirror image: present on the cache-read
- * branch, omitted on the others, and typed `?: undefined` there so it too
- * reads uniformly.
+ * subscribers can still read the property uniformly across the union. `vary`
+ * and `age` are the mirror image: present on the cache-read branch, omitted on
+ * the others, and typed `?: undefined` there so they too read uniformly.
  */
 export type CacheFetchDisposition =
   | {
@@ -271,6 +271,13 @@ export type CacheFetchDisposition =
        * read and nothing else.
        */
       vary: Vary<AnyParams>;
+      /**
+       * How old the SERVED entry was when it was served, in seconds since its
+       * birth date (see `entryUtils.age`). This is the entry's age, not its
+       * staleness: it does not depend on `freshUntilAge` or `maxAge`. It can be
+       * slightly NEGATIVE when the producer's clock runs ahead of this one.
+       */
+      age: number;
     }
   | {
       disposition: "served-from-producer" | "producer-error" | "aborted";
@@ -299,6 +306,8 @@ export type CacheFetchDisposition =
        * variant (see this file's overview).
        */
       vary?: undefined;
+      /** No stored entry was served, so no age. Absent, never 0. */
+      age?: undefined;
     }
   | {
       /**
@@ -320,6 +329,8 @@ export type CacheFetchDisposition =
       directivesImpliedBypass: boolean;
       /** No entry was served, so no variant. Absent, never `{}`. */
       vary?: undefined;
+      /** No stored entry was served, so no age. Absent, never 0. */
+      age?: undefined;
     };
 
 /**
