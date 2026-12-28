@@ -12,8 +12,8 @@ importers:
   .:
     dependencies:
       '@zingage/scheduling':
-        specifier: file:./vendor/zingage-scheduling-1.3.0-prototype.0.tgz
-        version: file:vendor/zingage-scheduling-1.3.0-prototype.0.tgz
+        specifier: ^1.4.0
+        version: 1.4.0
       debug:
         specifier: ^4.4.1
         version: 4.4.3
@@ -389,9 +389,9 @@ packages:
   '@types/pg@8.16.0':
     resolution: {integrity: sha512-RmhMd/wD+CF8Dfo+cVIy3RR5cl8CyfXQ0tGgW6XBL8L4LM/UTEbNXYRbLwU6w+CgrKBNbrQWt4FUtTfaU5jSYQ==}
 
-  '@zingage/scheduling@file:vendor/zingage-scheduling-1.3.0-prototype.0.tgz':
-    resolution: {integrity: sha512-gZ3kmDLgRVBie5lP2FB8ezhBph7fzwyFffoqNdH5Wh7NOJKeOEPkacGNou94hOSr44lPWa4Zau85+Cd+MyMKIg==, tarball: file:vendor/zingage-scheduling-1.3.0-prototype.0.tgz}
-    version: 1.3.0-prototype.0
+  '@zingage/scheduling@1.4.0':
+    resolution: {integrity: sha512-7OWUoVIP4L88EV2zhiATv16nV8uzFmrR/AuxmPm7LaNXNfPeFhKgtCSQ/3rIelsSfidM5KKDWLslmbh73b2rEA==}
+    engines: {node: '>=26.0.0'}
 
   assertion-error@2.0.1:
     resolution: {integrity: sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA==}
@@ -905,7 +905,7 @@ snapshots:
       pg-protocol: 1.11.0
       pg-types: 2.2.0
 
-  '@zingage/scheduling@file:vendor/zingage-scheduling-1.3.0-prototype.0.tgz':
+  '@zingage/scheduling@1.4.0':
     dependencies:
       debug: 4.4.3
       es-toolkit: 1.47.1

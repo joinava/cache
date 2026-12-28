@@ -6,6 +6,8 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 
 ### Breaking changes
 
+- The package needs Node.js 26 or later (before: 24.3 or later), because
+  `@zingage/scheduling` 1.4.0 needs it.
 - The package no longer exports `collapsedTaskCreator`. Import
   `wrapWithTaskCollapsing` from `@zingage/scheduling` instead. It has the same
   semantics. It rejects with a `SchedulingContractError` when its task
@@ -19,7 +21,7 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
   reads from many calls share Store calls, and the batch limit can split a
   `getMany` set. Pass `{ autoBatch: false }` to either method to skip the
   accumulation wait. The batch limit still splits a large set, and a Store
-  call can still carry other callers' reads that are ready at the same time.
+  call with room also takes other callers' waiting reads along.
 - `Cache.getMany` returns positional results containing successes or
   `Error` values. Handle each slot or use `throwIfAnyError` to reject partial
   failure.
@@ -62,9 +64,9 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
   Single-only capabilities dispatch promptly. Wrapper calls can skip the Store
   and the producer accumulation wait independently with `autoBatch` options.
   The batch limit applies to every Store and producer call, so a call with
-  `autoBatch: false` is not guaranteed to be one invocation, and its work can
-  share an invocation with other callers' work that is ready at the same
-  time. A wrapped `getMany` with `autoBatch.producer: false` sends each
+  `autoBatch: false` is not guaranteed to be one invocation, and its
+  invocation takes other callers' waiting work along while it has room, even
+  before the schedule of that work runs. A wrapped `getMany` with `autoBatch.producer: false` sends each
   request's producer work as soon as that request's cache read settles. It
   does not wait for the whole set.
 - Batching, sharing and call limits are built on the dispatcher of
@@ -95,7 +97,7 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
   (producer clients) limit the Store read calls and the producer calls that
   run at one time, for single and bulk capabilities. Work that waits for a
   slot stays queued: other requests can join it, it can be cancelled, the
-  call that gets the slot takes all the work that is ready then, up to the
+  call that gets the slot takes the work that waits then, up to the
   batch limit, and the wait counts as queue time in diagnostics.
 - The sharing window of `collapseOverlappingRequestsTime` now runs from the
   start of the producer call, not from the request that queued the work.

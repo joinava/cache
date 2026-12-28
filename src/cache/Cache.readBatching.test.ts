@@ -466,7 +466,11 @@ describe(
       const scheduled: (() => void)[] = [];
       const cache = cacheOver(store, {
         name: "direct-known-set",
-        readBatching: { batchScheduleFn: (run) => scheduled.push(run) },
+        // The known set fills its Store call, so no queued read rides along.
+        readBatching: {
+          maxBatchSize: 2,
+          batchScheduleFn: (run) => scheduled.push(run),
+        },
       });
       t.after(async () => await cache.close());
       const queued = cache.get(lookup("queued"));
@@ -475,6 +479,24 @@ describe(
       scheduled.forEach((run) => run());
       await queued;
       assert.deepEqual(getManyRequestCounts(), [2, 1]);
+    });
+
+    it("takes reads that still wait for the schedule along in a Store call with room", async (t) => {
+      const { store, getManyRequestCounts } = spiedStore();
+      const scheduled: (() => void)[] = [];
+      const cache = cacheOver(store, {
+        name: "direct-ride-along",
+        readBatching: { batchScheduleFn: (run) => scheduled.push(run) },
+      });
+      t.after(async () => await cache.close());
+      const queued = cache.get(lookup("queued"));
+      await cache.getMany([lookup("a"), lookup("b")], { autoBatch: false });
+      // The queued read settles although its schedule never ran.
+      await queued;
+      assert.deepEqual(getManyRequestCounts(), [3]);
+      scheduled.forEach((run) => run());
+      await cache.close();
+      assert.deepEqual(getManyRequestCounts(), [3]);
     });
 
     it("applies readBatching.maxBatchSize to every Store call", async (t) => {
@@ -775,7 +797,12 @@ describe("get with autoBatch: false", suiteOptions, () => {
     const { store, getManyRequestCounts } = spiedStore();
     const scheduled: (() => void)[] = [];
     const cache = cacheOver(store, {
-      readBatching: { batchScheduleFn: (run) => scheduled.push(run) },
+      // The direct read fills its Store call, so the queued read cannot ride
+      // along.
+      readBatching: {
+        maxBatchSize: 1,
+        batchScheduleFn: (run) => scheduled.push(run),
+      },
     });
     t.after(async () => await cache.close());
     await cache.store([{ id: "a", content: "a", directives: freshFor100 }]);

@@ -212,8 +212,8 @@ export type ProducerClientOptions<
    *
    * Work that waits for a slot stays queued, in arrival order. Other
    * requests can still join it, and it leaves the queue when every request
-   * on it is cancelled. For `produceMany`, a call takes the work that is
-   * ready when its slot frees, up to the batch limit, so a busy producer
+   * on it is cancelled. For `produceMany`, a call takes the work that
+   * waits when its slot frees, up to the batch limit, so a busy producer
    * gets fuller batches, not more calls. A call with
    * `autoBatch.producer: false` also waits for a slot, and so does a
    * background refresh. The wait counts as queue time in the `produce`
@@ -247,8 +247,8 @@ export type WrappedReadOptions = {
    * The option changes only the wait. The work is still sent in calls of at
    * most the stage's batch limit (`readBatching.maxBatchSize`,
    * `producerBatching.maxBatchSize`), so a large call can be several Store
-   * or `produceMany` calls, and one of them can also carry other callers'
-   * work that is ready at the same time.
+   * or `produceMany` calls, and one with room also takes other callers'
+   * waiting work along, before that work's own schedule runs.
    */
   autoBatch?: { store?: false; producer?: false };
   /**

@@ -291,7 +291,11 @@ describe("get", suiteOptions, () => {
     const client = wrapProducer({
       cache,
       produceMany: producer.bulk,
-      producerBatching: { batchScheduleFn: (run) => scheduled.push(run) },
+      producerBatching: {
+        // "a" fills its producer call, so "queued" cannot ride along.
+        maxBatchSize: 1,
+        batchScheduleFn: (run) => scheduled.push(run),
+      },
     });
     t.after(async () => {
       scheduled.forEach((run) => run());

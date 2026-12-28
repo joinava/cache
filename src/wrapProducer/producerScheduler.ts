@@ -6,7 +6,7 @@
  *   shares a call: `fifoBatches` accumulates work for a producer that takes
  *   batches (`produceMany`). Without a waiting set, each unit is its own
  *   call, ready at once, for a producer that takes one request (`produce`).
- * - An optional `ConcurrencyLimit` admission limits the producer calls that
+ * - An optional `ConcurrencyLimit` admitter limits the producer calls that
  *   run at one time.
  * - A `Sharing` in front of the dispatcher lets requests with the same key
  *   share one unit of work. {@link createProducerScheduler} holds the one
@@ -154,8 +154,13 @@ export function createProducerScheduler<Work, Produced>({
 
   const accumulates = batching !== undefined;
   const dispatcher = createDispatcher({
-    waiting: batching === undefined ? undefined : fifoBatches(batching),
-    admission:
+    waiting:
+      batching === undefined
+        ? undefined
+        : // `batchScheduleFn` decides when accumulated work leaves, also when
+          // it already fills a call.
+          fifoBatches({ ...batching, eligibleWhenFull: false }),
+    admitter:
       maxConcurrentCalls === undefined || maxConcurrentCalls === Infinity
         ? undefined
         : new ConcurrencyLimit(maxConcurrentCalls),

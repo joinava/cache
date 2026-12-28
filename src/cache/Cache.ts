@@ -100,8 +100,8 @@ export type ReadOptions = {
    * reads are ready for a Store call at once. It changes only the wait. The
    * reads still go to the Store in calls of at most
    * `readBatching.maxBatchSize`, so a large call can be several Store calls,
-   * and a Store call can also carry other callers' reads that are ready at
-   * the same time. The reads still wait for a slot under
+   * and a Store call with room also takes other callers' waiting reads
+   * along, before their own schedule runs. The reads still wait for a slot under
    * `maxConcurrentStoreReads`. A Store without `getMany` never accumulates,
    * so the option changes nothing there. `true` is not accepted, because
    * accumulation is already the default.
@@ -290,9 +290,12 @@ export default class Cache<
         ? fifoBatches({
             maxBatchSize: DEFAULT_READ_BATCH_SIZE,
             ...options.readBatching,
+            // `batchScheduleFn` decides when accumulated reads leave, also
+            // when they already fill a call.
+            eligibleWhenFull: false,
           })
         : undefined,
-      admission: storeReadLimit,
+      admitter: storeReadLimit,
       invoke: (reads) => this.#readStore(reads),
     });
     this.#capsEachKnownSet = !hasGetMany && storeReadLimit === undefined;

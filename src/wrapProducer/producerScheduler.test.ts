@@ -673,19 +673,18 @@ describe("a producer that takes batches", options, () => {
 
     const accumulated = request(scheduler, "a");
     const expedited = request(scheduler, "b", { call: { expedite: true } });
-    assert.equal(await expedited.result, "b");
-    // The accumulation's schedule makes "a" ready in the turn in which "c"
-    // is expedited, so one call takes both, in the order in which they
-    // became ready.
-    const alsoExpedited = request(scheduler, "c", {
-      call: { expedite: true },
-    });
+    // The expedited call has room, so it takes "a" along, although the
+    // schedule of "a" has not run. Expedited work goes first.
+    await Promise.all([accumulated.result, expedited.result]);
+    const alone = request(scheduler, "c", { call: { expedite: true } });
+    await alone.result;
+    // "a" has left already, so its schedule finds nothing to send.
     scheduled.splice(0).forEach((run) => run());
-    await Promise.all([accumulated.result, alsoExpedited.result]);
+    await scheduler.close();
 
     assert.deepEqual(calls, [
-      { values: ["b"], autoBatched: false },
-      { values: ["c", "a"], autoBatched: true },
+      { values: ["b", "a"], autoBatched: true },
+      { values: ["c"], autoBatched: false },
     ]);
     await scheduler.close();
   });

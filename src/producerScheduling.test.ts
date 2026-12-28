@@ -32,6 +32,8 @@ describe("automatic and direct producer dispatch", suiteOptions, () => {
     const { client, calls } = await recordingClient(t, {
       name: "producer-direct-join",
       producerBatching: {
+        // "b" fills its producer call, so "a" cannot ride along.
+        maxBatchSize: 1,
         batchScheduleFn: (dispatch) => scheduled.resolve(dispatch),
       },
       onProduce: async () => await produced.promise,

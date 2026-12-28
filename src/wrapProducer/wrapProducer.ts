@@ -74,7 +74,7 @@ export type WrapProducerOptions<
  * skips that accumulation wait for the call's misses, bypass requests, and
  * stale refreshes. Each request's work is ready as soon as its own cache read
  * settles, and reaches the producer in calls of at most the producerBatching
- * limit, which can also carry other callers' ready work.
+ * limit, which also take other callers' waiting work along.
  * Such a caller also makes compatible queued work ready immediately.
  *
  * Sharing covers pending requests within collapseOverlappingRequestsTime.
