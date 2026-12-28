@@ -11,7 +11,7 @@ over it finds nothing simpler.
 The failure this skill fixes: an agent ships a working design, then the user
 asks "why does X need Y?" and the agent answers with the better design in one
 turn. The agent had the knowledge. It did not ask the question. In one session
-of this package's v4 work, the user started nearly all of several dozen
+of this package's v5 work, the user started nearly all of several dozen
 design rounds. Most rounds began with one of these questions:
 
 - "Do we still need X?"

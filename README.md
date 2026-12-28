@@ -469,7 +469,7 @@ Shutdown guarantees differ by store: SQLite drains its writer, while Postgres ca
 ### Diagnostics
 
 The package publishes typed `read`, `read-store`, `fetch`, `produce`, and `store-entry` channels from `node:diagnostics_channel`.
-V4 removes `Cache.emitter` and its `store` event. Use `cacheStoreEntryChannel` for store diagnostics.
+V5 removes `Cache.emitter` and its `store` event. Use `cacheStoreEntryChannel` for store diagnostics.
 Producer messages require `failedRequestCount`. A resolved bulk invocation can report `outcome: "success"` with failed result slots.
 Logical reads and fetches report request outcomes and public-call duration. Physical Store and producer events report actual dispatch duration, request counts, failures, and queue wait.
 An operation failure is distinct from its affected logical slots. Bulk producer events can have a `mixed` trigger when requests have different production reasons.
@@ -497,9 +497,9 @@ The package does not calculate returned payload bytes, serialize values for tele
 
 Upgrading from 1.6.0, whose single channel reported a `status` string: `hit` → `served-from-cache`, `stale_while_revalidate` → `served-stale-while-revalidating`, and `miss`/`bypass` → `served-from-producer` (now distinguished by `directivesImpliedBypass`).
 
-### Migrating from v3
+### Migrating from v3 or v4
 
-- Rename `@zingage/cache:read-batch` subscriptions to `@zingage/cache:read-store`. Use `CACHE_READ_STORE_CHANNEL_NAME`, `cacheReadStoreChannel`, and `CacheReadStoreMessage`; v4 provides no old-name aliases.
+- Rename `@zingage/cache:read-batch` subscriptions to `@zingage/cache:read-store`. Use `CACHE_READ_STORE_CHANNEL_NAME`, `cacheReadStoreChannel`, and `CacheReadStoreMessage`; v5 provides no old-name aliases.
 
 - Replace `batchReads` with `readBatching`. Remove constructor participation flags.
 - Move the second `wrapProducer` argument into `produce`; move `wrapBulkProducer` producers into `produceMany` on `wrapProducer`.

@@ -1,8 +1,8 @@
 # Changelog
 
-Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
+Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
 
-## 4.0.0 — Unreleased
+## 5.0.0 — Unreleased
 
 ### Breaking changes
 
@@ -153,9 +153,9 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 - Client and Cache shutdown drain accepted reads, production, background
   refreshes, and persistence before cleanup.
 
-See the [v3 migration guide](README.md#migrating-from-v3),
+See the [migration guide](README.md#migrating-from-v3-or-v4),
 [Store implementation guide](docs/implementing-a-store.md), and
-[v4 design](docs/plans/2026-11-06-cache-v4-api.md) for details.
+[v5 design](docs/plans/2026-11-06-cache-v5-api.md) for details.
 Storage formats and database schemas are unchanged from 3.9.0. An upgrade from
 3.5.0 or earlier adds the `expires_at` column and its index (see 3.6.0).
 
