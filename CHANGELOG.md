@@ -12,7 +12,7 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
   because `@zingage/scheduling` needs the app's one copy of it.
 - An option that `@zingage/scheduling` rejects, such as `maxBatchSize: 0` or
   `maxConcurrentProducerCalls: 1.5`, throws its `SCHEDULING_INVALID_ARGUMENT`
-  error. To read this package's errors by type, add
+  error. To read the errors of `@zingage/scheduling` by type, add
   `schedulingErrorVocabulary` from `@zingage/scheduling` to your
   `makeErrorHelpers` call.
 - The package no longer exports `collapsedTaskCreator`. Import
