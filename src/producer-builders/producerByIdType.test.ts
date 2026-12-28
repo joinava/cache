@@ -42,6 +42,9 @@ const threeTypeRegistry = {
   extra_blob: resourceType<string>()({ matches: idStartsWith("extra:") }),
 } satisfies ResourceTypes;
 
+/** Drives a built producer directly, as a client would when it is not closing. */
+const callOptions = { signal: new AbortController().signal };
+
 describe("producerByIdType", () => {
   it("producerByIdType: an empty record throws at construction time, while a bare producer function is a legal whole-registry producer", async () => {
     const cache = new Cache({
@@ -88,10 +91,13 @@ describe("producerByIdType", () => {
         }),
       });
 
-      const direct = await producer({ ...emptyRequest, id: "site:1" });
+      const direct = await producer(
+        { ...emptyRequest, id: "site:1" },
+        callOptions,
+      );
       expect(direct.content).to.equal("site-site:1");
       expect(
-        (await producer({ ...emptyRequest, id: "biz:1" })).content,
+        (await producer({ ...emptyRequest, id: "biz:1" }, callOptions)).content,
       ).to.equal("biz-biz:1");
       expect(siteProducer.mock.callCount()).to.equal(1);
 
@@ -127,10 +133,13 @@ describe("producerByIdType", () => {
 
       // Classifies fine, but to a type this producer doesn't cover.
       const uncovered = await expectRejection(() =>
-        producer({
-          ...emptyRequest,
-          id: "biz:1" as string as `site:${string}`,
-        }),
+        producer(
+          {
+            ...emptyRequest,
+            id: "biz:1" as string as `site:${string}`,
+          },
+          callOptions,
+        ),
       );
       assert.ok(uncovered instanceof UnroutableIdError);
       expect(uncovered.detail).to.deep.equal({
@@ -144,10 +153,13 @@ describe("producerByIdType", () => {
 
       // Classifies to nothing at all.
       const unclassifiable = await expectRejection(() =>
-        producer({
-          ...emptyRequest,
-          id: "nope:1" as string as `site:${string}`,
-        }),
+        producer(
+          {
+            ...emptyRequest,
+            id: "nope:1" as string as `site:${string}`,
+          },
+          callOptions,
+        ),
       );
       assert.ok(unclassifiable instanceof UnroutableIdError);
       expect(unclassifiable.detail.reason).to.equal("unclassifiable");

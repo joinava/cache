@@ -58,9 +58,19 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 - Close producer clients before their shared Cache, then close externally
   owned dependencies. Shutdown drains accepted work without an implicit
   timeout; applications own their shutdown deadline.
+- Producers receive a second argument, `{ signal }` (`ProducerCallOptions`).
+  Check a producer function that already has an optional second parameter,
+  and a test that compares all of a mock producer's arguments, because both now
+  receive this object. The signal aborts only when the signal
+  passed to `close()` does. A call to a producer that `producerByIdType` or
+  `bulkProducerByIdType` built must pass this argument too.
 
 ### Features and fixes
 
+- `close({ signal })` on the producer clients limits the wait for producers.
+  When the signal aborts, waiting producer calls never start, running calls are
+  cut off, their late results are dropped, and `close()` rejects with the
+  signal's reason. `close()` still waits for Store reads and writes.
 - Use the public `@zingage/scheduling` package for cooperative processing and
   stable sorting. The default processing budget is now 4 ms instead of 8 ms.
 

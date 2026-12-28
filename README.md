@@ -514,7 +514,28 @@ Close producer clients first. Their `close()` rejects new calls, flushes queues,
 Accepted reads can still start production while the client drains. Cache close then drains accepted Store operations before invoking Store cleanup.
 SQLite releases its workers after accepted work and its writer checkpoint finish. MemoryStore stops its expiration timer. Postgres waits for its background work (the expiry sweep and the index build) and leaves the externally owned pool open.
 
-All close methods take no timeout. Repeated calls observe the same drain. Operational read, producer, and persistence failures stay on their original results and diagnostics.
+**Set a deadline for producers with `close({ signal })`.** By default, a client's `close()` waits for its producers for as long as they take. Pass a signal to limit that wait:
+
+```ts
+try {
+  await visits.close({ signal: AbortSignal.timeout(10_000) });
+} catch (error) {
+  // Some producer work was cut off.
+}
+await cache.close();
+```
+
+When the signal aborts:
+
+- Producer calls that have not started never start.
+- The client stops waiting for running calls, also for a producer that ignores its signal. Each producer gets `{ signal }` as its second argument, which aborts now. Pass it on, for example to `fetch`, to stop the work itself.
+- Requests that wait for a producer fail with the signal's reason. A request whose directives permit a stale entry after a producer error gets that entry.
+- The client drops results that arrive later, so nothing reaches the Store after `close()` settles.
+- `close()` rejects with the signal's reason if it cut any work off. Otherwise it resolves.
+
+The signal does not limit Store reads and writes. `close()` still waits for those. A producer that ignores its signal can keep running, so its own dependencies are not safe to close until it stops.
+
+`Cache.close()` and `Store.close()` take no signal or timeout. Repeated calls observe the same drain. Operational read, producer, and persistence failures stay on their original results and diagnostics.
 Close reports lifecycle or cleanup failures; it does not replay operation failures. Await `onStore` when successful persistence matters.
 The application owns its process deadline. Deadline expiry does not prove graceful completion or make dependencies safe to close.
 See [store shutdown details](docs/implementing-a-store.md#store-shutdown).

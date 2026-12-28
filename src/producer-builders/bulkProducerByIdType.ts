@@ -35,6 +35,7 @@ import {
 } from "../types/index.js";
 import type {
   LooseBulkProducer,
+  ProducerCallOptions,
   LooseRequestFor,
   LooseAnswerFor,
 } from "../types/05_Producer.js";
@@ -138,7 +139,10 @@ export function bulkProducerByIdType<
   type LooseRequest = LooseRequestFor<RT, Params>;
   type LooseAnswer = LooseAnswerFor<RT, Validators, Params>;
 
-  const dispatchingProducer = async (reqs: readonly LooseRequest[]) => {
+  const dispatchingProducer = async (
+    reqs: readonly LooseRequest[],
+    options: ProducerCallOptions,
+  ) => {
     // Throws UnroutableIdError on the first id that doesn't classify to exactly
     // one covered type -- before any sub-producer runs, so a batch with an
     // unroutable element contacts no origin at all. Unreachable through the
@@ -182,7 +186,10 @@ export function bulkProducerByIdType<
           // promises to isolate to one type's slots.
           let subResults: readonly (LooseAnswer | Error)[];
           try {
-            subResults = await subProducer(entries.map((it) => it.req));
+            subResults = await subProducer(
+              entries.map((it) => it.req),
+              options,
+            );
           } catch (error: unknown) {
             // This type's slots settle as Error elements, a CacheContractError
             // included. A non-Error failure is wrapped rather than stored

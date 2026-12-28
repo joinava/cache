@@ -111,6 +111,20 @@ export type FailedPrimaryProducerResult<
   supplementalResources: ProducerResultResource<Spec, Validators, Params>[];
 };
 
+/** What the client passes to every producer call, after the requests. */
+export type ProducerCallOptions = {
+  /**
+   * Aborts when the signal passed to the client's `close()` does, and never
+   * for any other reason. The client then stops waiting for the call and drops
+   * its result, so a producer can pass this signal on (for example, to
+   * `fetch`) to stop work that nobody will use.
+   *
+   * It never reports that a caller cancelled: several callers can share one
+   * producer call.
+   */
+  readonly signal: AbortSignal;
+};
+
 /**
  * A producer over some set of resource types: it sees exactly those types' ids
  * and returns results stamped with them. Used at both scales -- with a single
@@ -128,11 +142,12 @@ export type FailedPrimaryProducerResult<
  * A producer may also return a {@link FailedPrimaryProducerResult}: the
  * primary failed, but its supplementals are stored.
  *
- * Takes no `AbortSignal`. Every producer invocation goes through the wrappers'
- * collapsed-invocation task, which is shared between logical callers, so there
- * is no single signal it could forward without letting one caller cancel
- * another's work. Callers' aborts are honored one level up, where each caller's
- * *wait* is raced against its own signal.
+ * Its signal reports only a cut-off shutdown (see {@link ProducerCallOptions}),
+ * never a caller's abort. Every producer invocation goes through the wrappers'
+ * collapsed-invocation task, which is shared between logical callers, so
+ * forwarding one caller's signal would let it cancel another's work. Callers'
+ * aborts are honored one level up, where each caller's *wait* is raced against
+ * its own signal.
  */
 export type ResourceTypeProducer<
   RT extends ResourceTypes,
@@ -141,6 +156,7 @@ export type ResourceTypeProducer<
   Params extends AnyParams,
 > = (
   req: ReadonlyConsumerRequest<Params, IdOfResourceType<RT[K]>>,
+  options: ProducerCallOptions,
 ) => Promise<
   | RequestPairedProducerResult<
       SpecOf<RT>,
@@ -177,6 +193,7 @@ export type BulkResourceTypeProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly ReadonlyConsumerRequest<Params, IdOfResourceType<RT[K]>>[],
+  options: ProducerCallOptions,
 ) => Promise<
   (
     | RequestPairedProducerResult<
@@ -327,6 +344,7 @@ export type LooseProducer<
   Params extends AnyParams,
 > = (
   req: LooseRequestFor<RT, Params>,
+  options: ProducerCallOptions,
 ) => Promise<LooseAnswerFor<RT, Validators, Params>>;
 
 /** The internal, id-erased bulk dispatch shape; see `LooseProducer`. */
@@ -337,4 +355,5 @@ export type LooseBulkProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly LooseRequestFor<RT, Params>[],
+  options: ProducerCallOptions,
 ) => Promise<(LooseAnswerFor<RT, Validators, Params, ErrorType> | ErrorType)[]>;

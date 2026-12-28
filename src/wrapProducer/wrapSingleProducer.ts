@@ -39,7 +39,9 @@ export function wrapSingleProducer<
   const looseProduce = produce as LooseProducer<RT, Validators, Params>;
   return createProducerClient<RT, Covered, Validators, Params>(options, {
     producer: produce,
-    call: async (requests) => [await looseProduce(requests[0]!)],
+    call: async (requests, callOptions) => [
+      await looseProduce(requests[0]!, callOptions),
+    ],
     batching: undefined,
   });
 }
