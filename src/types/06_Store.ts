@@ -215,17 +215,17 @@ export type Store<
    * Shutdown does not imply a uniform drain guarantee. MemoryStore only stops
    * periodic cleanup. PostgresStore waits for its background work (expiry
    * sweep, index build) and leaves the supplied pool open. SqliteStore drains accepted worker tasks
-   * unless shutdown fails or times out. Await operation promises when their
+   * unless shutdown fails. Await operation promises when their
    * completion or errors matter.
    */
   [Symbol.asyncDispose](): Promise<void>;
 
   /**
-   * Same as Symbol.asyncDispose, but with a timeout. If you implement both this
-   * and Symbol.asyncDispose, Symbol.asyncDispose should simply call close with
-   * a default timeout.
+   * Same as Symbol.asyncDispose. If you implement both, Symbol.asyncDispose
+   * should simply call close. It takes no timeout: release the resources to
+   * completion.
    */
-  close?(timeout?: number): Promise<void>;
+  close?(): Promise<void>;
 };
 
 /**

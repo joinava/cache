@@ -226,18 +226,9 @@ export default class SqliteStore<
     await this.#write({ type: "delete", id });
   }
 
-  public async close(timeout?: number): Promise<void> {
+  public async close(): Promise<void> {
     this.#closePromise ??= this.#closeGracefully();
-
-    return timeout === undefined
-      ? this.#closePromise
-      : withTimeout(this.#closePromise, timeout, async () => {
-          this.#status = "closed";
-          await Promise.all([
-            this.#writerPool.destroy(),
-            this.#readPool.destroy(),
-          ]);
-        });
+    return this.#closePromise;
   }
 
   async #closeGracefully(): Promise<void> {
@@ -282,7 +273,7 @@ export default class SqliteStore<
   }
 
   public async [Symbol.asyncDispose](): Promise<void> {
-    return this.close(60_000);
+    return this.close();
   }
 
   #prepareEntries(
@@ -423,31 +414,3 @@ export default class SqliteStore<
 }
 
 const noopLogger: Logger = () => {};
-
-function withTimeout(
-  promise: Promise<void>,
-  timeoutMs: number,
-  onTimeout: () => Promise<void>,
-): Promise<void> {
-  if (!Number.isFinite(timeoutMs)) return promise;
-  if (timeoutMs < 0) {
-    return Promise.reject(
-      new Error("SqliteStore close timeout must be non-negative"),
-    );
-  }
-
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => {
-      void onTimeout().then(() => {
-        reject(new Error(`SqliteStore close timed out after ${timeoutMs}ms`));
-      }, reject);
-    }, timeoutMs);
-  });
-
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timeout !== undefined) {
-      clearTimeout(timeout);
-    }
-  });
-}

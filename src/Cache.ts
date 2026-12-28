@@ -863,20 +863,23 @@ export default class Cache<
     return this.#closed;
   }
 
-  public async close(timeout?: number) {
+  /**
+   * Rejects new operations, then shuts down the store. It takes no timeout: it
+   * settles when the store's own shutdown does. An application that needs a
+   * deadline sets one for its process.
+   */
+  public async close(): Promise<void> {
     this.#closed = true;
     // A batched read that `get()` accepted before this call still runs: start
     // the queued ones now, so that they are in flight when the store closes,
     // as unbatched reads would be. Do not wait for them to settle. The store's
-    // own close handles reads in flight, and `timeout` bounds it.
+    // own close handles reads in flight.
     this.#readBatcher?.flushNow();
-    return (
-      this.#dataStore.close?.(timeout) ?? this.#dataStore[Symbol.asyncDispose]()
-    );
+    return this.#dataStore.close?.() ?? this.#dataStore[Symbol.asyncDispose]();
   }
 
   public async [Symbol.asyncDispose]() {
-    return this.close(60_000);
+    return this.close();
   }
 
   /**

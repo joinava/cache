@@ -372,7 +372,7 @@ describe("Cache with batchReads", suiteOptions, () => {
     assert.equal(b?.usable, undefined);
   });
 
-  it("settles close(timeout) even when a batch's query never settles", async () => {
+  it("settles close() even when a batch's query never settles", async () => {
     // The query never settles. close() must still reach the store's close,
     // as it does for an unbatched read in flight.
     const { store, getManyRequestCounts } = spiedStore({
@@ -381,7 +381,7 @@ describe("Cache with batchReads", suiteOptions, () => {
     const cache = batchedCacheOver(store);
 
     void cache.get(lookup("a"));
-    await cache.close(100);
+    await cache.close();
 
     assert.deepEqual(getManyRequestCounts(), [1]);
   });

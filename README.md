@@ -385,7 +385,9 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Store shutdown
 
-MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for its background work (the expiry sweep and the index build), and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
+MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for its background work (the expiry sweep and the index build), and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown) and `Cache.close()`.
+
+No close method takes a timeout. 3.9.0 and earlier accepted one on `Cache.close()` and `SqliteStore.close()`, but only SqliteStore applied it. An application that needs a deadline sets one for its process. When that deadline expires, shutdown did not complete, so it is not safe to close the resources that the store uses.
 
 ### Read timing and batching
 
