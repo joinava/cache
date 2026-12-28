@@ -1,0 +1,164 @@
+/**
+ * @fileoverview The shutdown that every producer wrapper shares: `close()`,
+ * its one drain, and the cutoff that ends producer work when a deadline
+ * passes.
+ *
+ * @module
+ */
+import type { ProducerCallOptions } from "../types/05_RequestPairedProducer.js";
+import { PendingOperations } from "./pendingOperations.js";
+import { raceWithSignal } from "./utils.js";
+
+/** The options of a wrapped producer's `close()`. */
+export type CloseOptions = {
+  /**
+   * Ends the wait for producers. Without it, `close()` waits for every
+   * accepted producer call, however long it takes.
+   *
+   * When it aborts, no new producer call starts, and running calls are cut
+   * off: the wrapper stops waiting for them, aborts the signal that it gave
+   * them, and drops their results. Requests that wait for a cut-off call fail
+   * with the signal's reason, or get their stale entry where the wrapper
+   * permits one after a producer error. `close()` then rejects with the same
+   * reason.
+   *
+   * It does not limit store reads and writes. `close()` still waits for
+   * those, so that the cache can close next.
+   *
+   * A repeated `close()` can pass a signal to an earlier call's drain.
+   */
+  signal?: AbortSignal | undefined;
+};
+
+/** What every wrapped producer function carries besides its call signature. */
+export type WrappedProducerLifecycle = {
+  /**
+   * Rejects new calls, and waits for the accepted ones and for everything
+   * they started: producer calls, background refreshes, and store writes. It
+   * does not close the cache, which other wrappers can share.
+   *
+   * It rejects only if its signal cut work off. Failed producer calls and
+   * failed writes are reported where they always are. Repeated calls return
+   * the result of the first one.
+   */
+  readonly close: (options?: CloseOptions) => Promise<void>;
+  /**
+   * Calls `close()` with a signal that aborts after the wrapper's
+   * `disposeTimeoutMs`.
+   */
+  readonly [Symbol.asyncDispose]: () => Promise<void>;
+};
+
+const DEFAULT_DISPOSE_TIMEOUT_MS = 20_000;
+
+/** Node's timers run a longer delay after 1 ms instead. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/**
+ * One wrapper's shutdown. The wrapper's public function goes through
+ * {@link ProducerShutdown.guard}. Everything that can outlive the call that
+ * started it goes through {@link ProducerShutdown.operations}, and everything
+ * that can outlast a deadline goes through {@link ProducerShutdown.run}.
+ */
+export class ProducerShutdown {
+  readonly #cacheName: string;
+  readonly #cutoff = new AbortController();
+  #closing: Promise<void> | undefined;
+  #cutWorkOff = false;
+
+  /** What `close()` waits for. */
+  readonly operations = new PendingOperations();
+
+  /** What each producer call receives. */
+  readonly producerOptions: ProducerCallOptions = {
+    signal: this.#cutoff.signal,
+  };
+
+  constructor(cacheName: string) {
+    this.#cacheName = cacheName;
+  }
+
+  /** Throws the cutoff's reason if it happened, and records that work was cut off. */
+  throwIfCutOff(): void {
+    if (!this.#cutoff.signal.aborted) return;
+    this.#cutWorkOff = true;
+    throw this.#cutoff.signal.reason;
+  }
+
+  /**
+   * Runs `start` synchronously, and rejects with the cutoff's reason as soon
+   * as it happens, even if `start`'s promise never settles. `start` does not
+   * run after the cutoff.
+   */
+  async run<T>(start: () => T | Promise<T>): Promise<T> {
+    this.throwIfCutOff();
+    try {
+      return await raceWithSignal(Promise.try(start), this.#cutoff.signal);
+    } catch (error) {
+      this.throwIfCutOff();
+      throw error;
+    }
+  }
+
+  /**
+   * Turns a wrapper's inner function into its public one: calls are rejected
+   * once `close()` was called, and `close()` waits for the accepted ones.
+   */
+  guard<Args extends unknown[], Result>(
+    call: (...args: Args) => Promise<Result>,
+    disposeTimeoutMs = DEFAULT_DISPOSE_TIMEOUT_MS,
+  ): ((...args: Args) => Promise<Result>) & WrappedProducerLifecycle {
+    const isTimerDelay =
+      Number.isInteger(disposeTimeoutMs) &&
+      disposeTimeoutMs >= 0 &&
+      disposeTimeoutMs <= MAX_TIMER_MS;
+    if (disposeTimeoutMs !== Infinity && !isTimerDelay) {
+      throw new RangeError(
+        `disposeTimeoutMs must be Infinity or an integer from 0 to ${String(MAX_TIMER_MS)}, but it is ${String(disposeTimeoutMs)}`,
+      );
+    }
+
+    const guarded = (...args: Args): Promise<Result> =>
+      this.#closing === undefined
+        ? this.operations.track(call(...args))
+        : Promise.reject(
+            new Error(
+              `The producer wrapper over cache "${this.#cacheName}" is closed`,
+            ),
+          );
+
+    return Object.assign(guarded, {
+      close: (options?: CloseOptions) => this.#close(options?.signal),
+      [Symbol.asyncDispose]: () =>
+        this.#close(
+          disposeTimeoutMs === Infinity
+            ? undefined
+            : AbortSignal.timeout(disposeTimeoutMs),
+        ),
+    });
+  }
+
+  #close(signal: AbortSignal | undefined): Promise<void> {
+    this.#closing ??= (async () => {
+      await this.operations.drain();
+      if (this.#cutWorkOff) throw this.#cutoff.signal.reason;
+    })();
+
+    const closing = this.#closing;
+    if (signal === undefined) return closing;
+
+    const cutOff = () => {
+      this.#cutoff.abort(signal.reason);
+    };
+    if (signal.aborted) {
+      cutOff();
+      return closing;
+    }
+    signal.addEventListener("abort", cutOff, { once: true });
+    const stopListening = () => {
+      signal.removeEventListener("abort", cutOff);
+    };
+    void closing.then(stopListening, stopListening);
+    return closing;
+  }
+}

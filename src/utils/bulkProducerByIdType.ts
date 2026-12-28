@@ -29,6 +29,7 @@ import type {
   AnyValidators,
   ReadonlyConsumerRequest,
   FailedPrimaryProducerResult,
+  ProducerCallOptions,
   RequestPairedProducerResult,
 } from "../types/index.js";
 import { resolveCoveredSubProducer } from "./producerByIdType.js";
@@ -68,6 +69,7 @@ export type BulkResourceTypeProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly ReadonlyConsumerRequest<Params, IdOfResourceType<RT[K]>>[],
+  options: ProducerCallOptions,
 ) => Promise<
   (
     | RequestPairedProducerResult<
@@ -181,7 +183,10 @@ export function bulkProducerByIdType<
   type LooseRequest = LooseRequestFor<RT, Params>;
   type LooseAnswer = LooseAnswerFor<RT, Validators, Params>;
 
-  const dispatchingProducer = async (reqs: readonly LooseRequest[]) => {
+  const dispatchingProducer = async (
+    reqs: readonly LooseRequest[],
+    options: ProducerCallOptions,
+  ) => {
     // Throws UnroutableIdError on the first id that doesn't classify to exactly
     // one covered type -- before any sub-producer runs, so a batch with an
     // unroutable element contacts no origin at all. Unreachable through the
@@ -224,7 +229,10 @@ export function bulkProducerByIdType<
           // promises to isolate to one type's slots.
           let subResults: readonly (LooseAnswer | Error)[];
           try {
-            subResults = await subProducer(entries.map((it) => it.req));
+            subResults = await subProducer(
+              entries.map((it) => it.req),
+              options,
+            );
           } catch (error: unknown) {
             // Per-request error isolation survives the merge: this type's
             // slots settle as Error elements instead of failing the whole

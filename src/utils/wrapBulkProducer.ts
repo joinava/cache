@@ -17,6 +17,7 @@ import type {
   ResourceTypes,
   SpecOf,
   PartialReadonlyConsumerRequest,
+  ProducerCallOptions,
 } from "../types/index.js";
 import {
   collapsedInvocationTaskCreator,
@@ -24,6 +25,10 @@ import {
 } from "./collapsedTaskCreator.js";
 import { servedEntryAttribution } from "./cacheHelpers.js";
 import { normalizeVary } from "./normalization.js";
+import {
+  ProducerShutdown,
+  type WrappedProducerLifecycle,
+} from "./producerShutdown.js";
 import {
   completeRequest,
   isFailedPrimaryProducerResult,
@@ -85,6 +90,7 @@ export type LooseBulkProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly LooseRequestFor<RT, Params>[],
+  options: ProducerCallOptions,
 ) => Promise<(LooseAnswerFor<RT, Validators, Params, ErrorType> | ErrorType)[]>;
 
 /**
@@ -162,7 +168,7 @@ type WrappedBulkProducerFn<
     reqs: Reqs,
     options?: ProducerAllowedCallOptions,
   ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, never>>;
-};
+} & WrappedProducerLifecycle;
 
 /**
  * Fundamentally, this function takes a bulk producer that returns values for
@@ -220,16 +226,21 @@ type WrappedBulkProducerFn<
  *   the cache read completes, the function throws without contacting any
  *   producer for the non-bypass requests.
  *
- * - Once a producer must be called (for misses and bypass requests), no signal
- *   reaches the producer (because those calls may be shared with other callers
- *   via request collapsing) -- bulk producers take no `options` parameter at
- *   all, for the reason given in the `wrapProducer` JSDoc. The caller's wait is
+ * - Once a producer must be called (for misses and bypass requests), the
+ *   caller's signal does not reach the producer (because those calls may be
+ *   shared with other callers via request collapsing). The caller's wait is
  *   raced against the signal so they can bail out early, and the producers'
  *   results are always stored.
  *
  * - **Background refresh** (stale-while-revalidate): these calls are
  *   fire-and-forget and never receive a signal, since the caller has already
  *   been given a (stale) result.
+ *
+ * ## Shutdown
+ *
+ * `close()` and `[Symbol.asyncDispose]()` work as in {@link wrapProducer}. A
+ * cutoff fails a call as a rejected bulk producer does: the whole call rejects,
+ * without a fallback to stale entries.
  *
  * @param options - The cache to wrap, plus the wrapping behaviour; see
  *   {@link WrapProducerOptions}. `options.cache` is where values returned by
@@ -253,6 +264,35 @@ export function wrapBulkProducer<
   options: WrapProducerOptions<RT, Validators, Params>,
   producer: CoveringBulkProducer<RT, Covered, Validators, Params, ErrorType>,
 ): WrappedBulkProducerFn<RT, Covered, Validators, Params, ErrorType> {
+  const shutdown = new ProducerShutdown(options.cache.name);
+  // SAFETY: the runtime function is id-erased internally (see LooseProducer
+  // in wrapProducer.ts), but every path upholds the per-id contract the
+  // signature promises: cache reads narrow by id, and each producer's
+  // request-paired results are stamped with their own requests' ids.
+  return shutdown.guard(
+    unguardedWrapBulkProducer(options, producer, shutdown),
+    options.disposeTimeoutMs,
+  ) as unknown as WrappedBulkProducerFn<
+    RT,
+    Covered,
+    Validators,
+    Params,
+    ErrorType
+  >;
+}
+
+/** The bulk counterpart of `unguardedWrapProducer`; see it. */
+export function unguardedWrapBulkProducer<
+  RT extends ResourceTypes,
+  Covered extends ResourceTypeName<RT>,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error,
+>(
+  options: WrapProducerOptions<RT, Validators, Params>,
+  producer: CoveringBulkProducer<RT, Covered, Validators, Params, ErrorType>,
+  shutdown: ProducerShutdown,
+) {
   const {
     cache,
     collapseOverlappingRequestsTime = 3,
@@ -278,7 +318,7 @@ export function wrapBulkProducer<
     logTrace("contacting bulk producer", { reqs });
     let responses: (LooseAnswer | ErrorType)[];
     try {
-      responses = await producer(reqs);
+      responses = await producer(reqs, shutdown.producerOptions);
     } catch (error: unknown) {
       // A by-id-type producer routes ids itself and may throw a special
       // UnroutableIdError if the id can't be classified to a covered type.
@@ -290,10 +330,10 @@ export function wrapBulkProducer<
     return responses;
   };
 
-  // One collapsed invocation per request batch. No signal reaches the producer
-  // -- the invocation may be shared with callers who haven't aborted, so there
-  // is no one caller's signal to hand it, which is why `CoveringBulkProducer`
-  // takes no options parameter at all. The task always fires a (non-awaited)
+  // One collapsed invocation per request batch. No caller's signal reaches the
+  // producer -- the invocation may be shared with callers who haven't aborted,
+  // so there is no one caller's signal to hand it. Unless a shutdown cuts it
+  // off, the task always fires a (non-awaited)
   // cache.store() with the non-error results after the producer succeeds (so
   // its work isn't wasted even when every caller that triggered it has
   // aborted), and publishes the invocation's `produce` diagnostics message when
@@ -322,6 +362,11 @@ export function wrapBulkProducer<
         readonly resourceType: string;
       }[],
     ) => {
+      // An invocation can outlive the call that started it: a background
+      // refresh, or a caller that aborted.
+      using _operation = shutdown.operations.start();
+      shutdown.throwIfCutOff();
+
       const start = performance.now();
 
       const publishProduce = (
@@ -356,7 +401,7 @@ export function wrapBulkProducer<
       const reqs = requestItems.map((it) => it.req);
       let answers: (LooseAnswer | ErrorType)[];
       try {
-        answers = await callProducerAndLog(reqs);
+        answers = await shutdown.run(() => callProducerAndLog(reqs));
         // A producer whose results do not line up 1:1 with the requests it was
         // given violated its contract, and the positional (result, request)
         // pairing is no longer trustworthy -- a dropped middle element would
@@ -420,11 +465,12 @@ export function wrapBulkProducer<
         resourcesToStore,
       });
 
-      const stored = (
-        resourcesToStore.length === 0
+      const stored = shutdown.operations.track(
+        (resourcesToStore.length === 0
           ? Promise.resolve()
           : Promise.try(() => cache.store(resourcesToStore))
-      ).then(() => undefined);
+        ).then(() => undefined),
+      );
       void stored.catch((error: unknown) => {
         logTrace(`error storing bulk producer's response`, error);
       });
@@ -438,7 +484,7 @@ export function wrapBulkProducer<
   const normalizeVaryBound = (vary: Vary<Params>) =>
     normalizeVary(cache.normalizeParamName, cache.normalizeParamValue, vary);
 
-  const wrappedBulkProducer = async function (
+  return async function (
     reqs: readonly PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>[],
     callOptions?: WrappedCallOptions,
   ): Promise<(LooseEntry | ErrorType | undefined)[]> {
@@ -877,16 +923,4 @@ export function wrapBulkProducer<
 
     return orderedResults;
   };
-
-  // SAFETY: the runtime function is id-erased internally (see LooseProducer
-  // in wrapProducer.ts), but every path upholds the per-id contract the
-  // signature promises: cache reads narrow by id, and each producer's
-  // request-paired results are stamped with their own requests' ids.
-  return wrappedBulkProducer as unknown as WrappedBulkProducerFn<
-    RT,
-    Covered,
-    Validators,
-    Params,
-    ErrorType
-  >;
 }

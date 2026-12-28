@@ -25,6 +25,7 @@ import type {
   ProducerResultResource,
   FailedPrimaryProducerResult,
   RequestPairedProducerResult,
+  ProducerCallOptions,
 } from "../types/index.js";
 import {
   builtBranches,
@@ -37,12 +38,17 @@ import {
   type BulkProducersFor,
 } from "./bulkProducerByIdType.js";
 import { producerByIdType } from "./producerByIdType.js";
+import {
+  ProducerShutdown,
+  type WrappedProducerLifecycle,
+} from "./producerShutdown.js";
 import { zip2 } from "./utils.js";
-import wrapProducer, {
+import {
+  unguardedWrapProducer,
   type ProducersFor,
   type WrapProducerOptions,
 } from "./wrapProducer.js";
-import { wrapBulkProducer } from "./wrapBulkProducer.js";
+import { unguardedWrapBulkProducer } from "./wrapBulkProducer.js";
 
 /**
  * ## Hashed-input producers vs. (plain) producers
@@ -366,7 +372,7 @@ type WrappedHashedInputProducer<
     input: Input,
     options?: HashedInputCallOptions<ProducerAllowedCallOptions>,
   ): Promise<HashedInputEntry<RT, MintedId, Validators, Params>>;
-};
+} & WrappedProducerLifecycle;
 
 /** The bulk analogue of {@link WrappedHashedInputProducer}. */
 type WrappedBulkHashedInputProducer<
@@ -409,7 +415,7 @@ type WrappedBulkHashedInputProducer<
   ): Promise<
     (HashedInputEntry<RT, MintedId, Validators, Params> | ErrorType)[]
   >;
-};
+} & WrappedProducerLifecycle;
 
 /**
  * A hashed-input wrapper's per-call options: the underlying wrapper's, plus
@@ -544,7 +550,9 @@ function branchEntriesFor(
   wrapperName: string,
   hashedInputProducer: HashedInputProducer<HashedInputProducerMeta> | undefined,
   hashInput: ((input: never) => string | Promise<string>) | undefined,
-  produce: ((input: never) => Promise<unknown>) | undefined,
+  produce:
+    | ((input: never, options: ProducerCallOptions) => Promise<unknown>)
+    | undefined,
 ): readonly (readonly [string | undefined, LooseBranch<never>])[] {
   if (hashedInputProducer !== undefined) {
     if (hashInput !== undefined || produce !== undefined) {
@@ -582,7 +590,8 @@ function branchEntriesFor(
  *
  * See the module docs for when to use this vs. {@link wrapProducer}, and for the
  * branch/coverage/minted-id contracts. Any {@link WrapProducerOptions} field may
- * be set alongside.
+ * be set alongside. `close()` also waits for `hashInput` calls, and a cutoff ends
+ * that wait too.
  */
 export function wrapHashedInputProducer<
   RT extends ResourceTypes,
@@ -611,6 +620,7 @@ export function wrapHashedInputProducer<
     hashInput: (input: Input) => MintedId | Promise<MintedId>;
     produce: (
       input: ReadonlyDeep<Input>,
+      options: ProducerCallOptions,
     ) => Promise<
       HashedInputProducerResult<
         Input,
@@ -627,7 +637,7 @@ export function wrapHashedInputProducer(
   options: WrapProducerOptions<ResourceTypes, AnyValidators, AnyParams> & {
     hashedInputProducer?: HashedInputProducer<HashedInputProducerMeta>;
     hashInput?: (input: never) => string | Promise<string>;
-    produce?: (input: never) => Promise<unknown>;
+    produce?: (input: never, options: ProducerCallOptions) => Promise<unknown>;
   },
 ): unknown {
   // `cache` is read directly AND left in `producerOptions`: this wrapper needs
@@ -643,10 +653,13 @@ export function wrapHashedInputProducer(
     produce,
   );
   const registry = new InputRegistry<never>();
+  // Shared with the wrapper underneath, so one drain and one cutoff cover both.
+  const shutdown = new ProducerShutdown(cache.name);
   const hashSupplementals = makeSupplementalHasher<never>(
     "wrapHashedInputProducer",
     branchEntries,
     cache,
+    shutdown,
   );
 
   // The internal producer for a branch recovers that branch's input from the
@@ -654,9 +667,10 @@ export function wrapHashedInputProducer(
   // synchronously before `produce` is invoked, so the input is read while
   // still registered (see InputRegistry docs).
   const internalProducerFor =
-    (branch: LooseBranch<never>) => async (req: { readonly id: string }) => {
+    (branch: LooseBranch<never>) =>
+    async (req: { readonly id: string }, options: ProducerCallOptions) => {
       const input = registry.get(req.id);
-      return hashSupplementals(await branch.produce(input as never));
+      return hashSupplementals(await branch.produce(input as never, options));
     };
 
   // With named branches the per-type record goes through `producerByIdType`,
@@ -672,15 +686,16 @@ export function wrapHashedInputProducer(
   // minted, checked below to classify to that branch's type before any request.
   const wrapped =
     hashedInputProducer === undefined
-      ? wrapProducer(
+      ? unguardedWrapProducer(
           producerOptions,
           // Non-null: branchEntriesFor guarantees exactly one entry here.
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
           internalProducerFor(branchEntries[0]![1]) as unknown as Parameters<
-            typeof wrapProducer
+            typeof unguardedWrapProducer
           >[1],
+          shutdown,
         )
-      : wrapProducer(
+      : unguardedWrapProducer(
           producerOptions,
           producerByIdType(
             cache.resourceTypes,
@@ -696,9 +711,10 @@ export function wrapHashedInputProducer(
               AnyParams
             >,
           ),
+          shutdown,
         );
 
-  return async (
+  const compute = async (
     input: never,
     callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
@@ -710,7 +726,9 @@ export function wrapHashedInputProducer(
       branchEntries,
       input,
     );
-    const id = await branch.hashInput(input);
+    const id = await shutdown.operations.track(
+      shutdown.run(() => branch.hashInput(input)),
+    );
     signal?.throwIfAborted();
 
     checkMintedId(cache, branchName, id);
@@ -736,6 +754,7 @@ export function wrapHashedInputProducer(
       registry.release(id);
     }
   };
+  return shutdown.guard(compute, options.disposeTimeoutMs);
 }
 
 /**
@@ -776,6 +795,7 @@ export function wrapBulkHashedInputProducer<
     hashInput: (input: Input) => MintedId | Promise<MintedId>;
     produce: (
       inputs: readonly ReadonlyDeep<Input>[],
+      options: ProducerCallOptions,
     ) => Promise<
       readonly (
         | HashedInputProducerResult<
@@ -803,7 +823,10 @@ export function wrapBulkHashedInputProducer(
   options: WrapProducerOptions<ResourceTypes, AnyValidators, AnyParams> & {
     hashedInputProducer?: HashedInputProducer<HashedInputProducerMeta>;
     hashInput?: (input: never) => string | Promise<string>;
-    produce?: (inputs: readonly never[]) => Promise<unknown>;
+    produce?: (
+      inputs: readonly never[],
+      options: ProducerCallOptions,
+    ) => Promise<unknown>;
   },
 ): unknown {
   // `cache` both read directly and left in `producerOptions`; see the single
@@ -814,6 +837,7 @@ export function wrapBulkHashedInputProducer(
   type LooseBulkBranch = Omit<LooseBranch<never>, "produce"> & {
     produce: (
       inputs: readonly ReadonlyDeep<never>[],
+      options: ProducerCallOptions,
     ) => Promise<
       (
         | HashedInputProducerResult<never, CacheSpec, AnyValidators, AnyParams>
@@ -826,13 +850,16 @@ export function wrapBulkHashedInputProducer(
     "wrapBulkHashedInputProducer",
     hashedInputProducer,
     hashInput,
-    produce as ((input: never) => Promise<unknown>) | undefined,
+    produce,
   ) as unknown as readonly (readonly [string | undefined, LooseBulkBranch])[];
   const registry = new InputRegistry<never>();
+  // Shared with the wrapper underneath, so one drain and one cutoff cover both.
+  const shutdown = new ProducerShutdown(cache.name);
   const hashSupplementals = makeSupplementalHasher<never>(
     "wrapBulkHashedInputProducer",
     branchEntries,
     cache,
+    shutdown,
   );
   // Bound concurrent input hashing (see HASH_CONCURRENCY); shared across calls.
   const hashLimit = pLimit(HASH_CONCURRENCY);
@@ -840,12 +867,16 @@ export function wrapBulkHashedInputProducer(
   // Each branch's internal bulk producer recovers its inputs from the registry
   // (synchronously, while still registered) and hands the batch to `produce`.
   const internalProducerFor =
-    (branch: LooseBulkBranch) => (reqs: readonly { readonly id: string }[]) => {
+    (branch: LooseBulkBranch) =>
+    (
+      reqs: readonly { readonly id: string }[],
+      options: ProducerCallOptions,
+    ) => {
       const inputs = reqs.map((req) =>
         registry.get(req.id),
       ) as readonly ReadonlyDeep<never>[];
       return branch
-        .produce(inputs)
+        .produce(inputs, options)
         .then(async (results) =>
           Promise.all(
             results.map(async (result) =>
@@ -858,15 +889,16 @@ export function wrapBulkHashedInputProducer(
   // Same routing choice and bridging casts as wrapHashedInputProducer's; see there.
   const wrapped =
     hashedInputProducer === undefined
-      ? wrapBulkProducer(
+      ? unguardedWrapBulkProducer(
           producerOptions,
           // Non-null: branchEntriesFor guarantees exactly one entry here.
           // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
           internalProducerFor(branchEntries[0]![1]) as unknown as Parameters<
-            typeof wrapBulkProducer
+            typeof unguardedWrapBulkProducer
           >[1],
+          shutdown,
         )
-      : wrapBulkProducer(
+      : unguardedWrapBulkProducer(
           producerOptions,
           bulkProducerByIdType(
             cache.resourceTypes,
@@ -883,9 +915,10 @@ export function wrapBulkHashedInputProducer(
               Error
             >,
           ),
+          shutdown,
         );
 
-  return async (
+  const compute = async (
     inputs: readonly never[],
     callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
@@ -904,7 +937,9 @@ export function wrapBulkHashedInputProducer(
     );
     const ids = await Promise.all(
       routed.map(async ([input, [, branch]]) =>
-        hashLimit(async () => branch.hashInput(input)),
+        shutdown.operations.track(
+          hashLimit(() => shutdown.run(() => branch.hashInput(input))),
+        ),
       ),
     );
     signal?.throwIfAborted();
@@ -940,6 +975,7 @@ export function wrapBulkHashedInputProducer(
       ids.forEach((id) => registry.release(id));
     }
   };
+  return shutdown.guard(compute, options.disposeTimeoutMs);
 }
 
 /**
@@ -959,6 +995,7 @@ function makeSupplementalHasher<Input>(
     Pick<LooseBranch<Input>, "matchesInput" | "hashInput">,
   ])[],
   cache: { readonly name: string; classify: (id: string) => string },
+  shutdown: ProducerShutdown,
 ) {
   // One limiter shared across every call of the returned resolver.
   const limit = pLimit(HASH_CONCURRENCY);
@@ -1004,16 +1041,20 @@ function makeSupplementalHasher<Input>(
           // loudly (named branch) instead of a silent store-time
           // rejection behind the wrappers' fire-and-forget store.
           const { input, ...rest } = resource;
-          return limit(async () => {
-            const [branchName, branch] = findBranch(
-              wrapperName,
-              branchEntries,
-              input,
-            );
-            const id = await branch.hashInput(input as Input);
-            checkMintedId(cache, branchName, id);
-            return { ...rest, id };
-          });
+          return shutdown.operations.track(
+            limit(async () => {
+              const [branchName, branch] = findBranch(
+                wrapperName,
+                branchEntries,
+                input,
+              );
+              const id = await shutdown.run(() =>
+                branch.hashInput(input as Input),
+              );
+              checkMintedId(cache, branchName, id);
+              return { ...rest, id };
+            }),
+          );
         }),
       ),
     } as unknown as RequestPairedProducerResult<

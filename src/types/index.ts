@@ -30,6 +30,7 @@ export type {
 } from "./04_ProducerResult.js";
 export type {
   FailedPrimaryProducerResult,
+  ProducerCallOptions,
   RequestPairedProducer,
   RequestPairedProducerResult,
 } from "./05_RequestPairedProducer.js";

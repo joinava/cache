@@ -7,6 +7,17 @@ import type {
   ProducerResultResourceObject,
 } from "./04_ProducerResult.js";
 
+/** What a wrapper passes to every producer call, after the request(s). */
+export type ProducerCallOptions = {
+  /**
+   * Aborts when the signal passed to the wrapper's `close()` does, and never
+   * for any other reason. The wrapper then stops waiting for the call and
+   * drops its result, so a producer can pass this signal on (for example, to
+   * `fetch`) to stop work that nobody will use.
+   */
+  readonly signal: AbortSignal;
+};
+
 /**
  * A producer paired with a consumer request: invoked with the full request,
  * the producer is expected to return a {@link RequestPairedProducerResult}
@@ -24,11 +35,12 @@ import type {
  * themselves take a `CoveringProducer` and dispatch through their own erased
  * internal shape, so nothing in the package consumes this type.
  *
- * Takes no `AbortSignal`. Every producer invocation goes through the wrappers'
- * collapsed-invocation task, which is shared between logical callers, so there
- * is no single signal it could forward without letting one caller cancel
- * another's work. Callers' aborts are honored one level up, where each caller's
- * *wait* is raced against its own signal.
+ * No caller's `AbortSignal` reaches it. Every producer invocation goes through
+ * the wrappers' collapsed-invocation task, which is shared between logical
+ * callers, so there is no single signal it could forward without letting one
+ * caller cancel another's work. Callers' aborts are honored one level up, where
+ * each caller's *wait* is raced against its own signal. The signal that it does
+ * receive reports only a cut-off shutdown; see {@link ProducerCallOptions}.
  *
  * Implementations of this type MUST NOT be `instanceof Error`, as instanceof
  * Error is used elsewhere to detect if the result could not be returned.
@@ -39,6 +51,7 @@ export type RequestPairedProducer<
   Params extends AnyParams = AnyParams,
 > = <Id extends Spec["id"]>(
   req: ReadonlyConsumerRequest<Params, Id>,
+  options: ProducerCallOptions,
 ) => Promise<
   | RequestPairedProducerResult<Spec, Validators, Params, Id>
   | FailedPrimaryProducerResult<Spec, Validators, Params>

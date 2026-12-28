@@ -21,7 +21,11 @@ import {
   resourceTypesEntries,
   type ResourceTypesEntries,
 } from "../resourceTypeClassification.js";
-import type { AnyParams, AnyValidators } from "../types/index.js";
+import type {
+  AnyParams,
+  AnyValidators,
+  ProducerCallOptions,
+} from "../types/index.js";
 import {
   UnroutableIdError,
   type UnroutableIdReason,
@@ -153,7 +157,10 @@ export function producerByIdType<
 
   type LooseRequest = LooseRequestFor<RT, Params>;
 
-  const dispatchingProducer = async (req: LooseRequest) => {
+  const dispatchingProducer = async (
+    req: LooseRequest,
+    options: ProducerCallOptions,
+  ) => {
     // Throws UnroutableIdError when the id doesn't classify to exactly one
     // covered type. Unreachable through `wrapProducer` unless the registry here
     // disagrees with the cache's; reachable whenever the returned producer is
@@ -164,7 +171,7 @@ export function producerByIdType<
       coveredResourceTypes,
       req.id,
     );
-    return subProducer(req);
+    return subProducer(req, options);
   };
 
   // SAFETY: the dispatching function is id-erased internally (see
