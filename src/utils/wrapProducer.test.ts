@@ -1052,6 +1052,7 @@ describe("wrapProducer", () => {
       // The producer has no vary parameters, so only Cache.get normalizes
       // this request. An eager overlay lookup would normalize it again.
       assert.equal(normalize.mock.callCount() - before, 1);
+      store.releaseAll();
       await cache.close();
     });
 
@@ -1061,7 +1062,8 @@ describe("wrapProducer", () => {
         producer,
       );
       await wrapped({ id: "x" });
-      await gatedCache.close();
+      // Not awaited: close() waits for the write, which afterEach releases.
+      void gatedCache.close();
       await assert.rejects(wrapped({ id: "x" }), /closed/);
       assert.equal(producer.mock.callCount(), 1);
     });
@@ -1448,6 +1450,7 @@ describe("wrapProducer", () => {
           assert.equal((await call).content, "produced-again");
           assert.equal(produce.mock.callCount(), 2);
         }
+        store.releaseAll();
         await cache.close();
       });
     }

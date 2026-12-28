@@ -6,6 +6,7 @@ import type { AnyParams } from "../types/01_Params.js";
 import type { AnyValidators } from "../types/02_Validators.js";
 import type { EntryForId } from "../types/06_Normalization.js";
 import type { Store, StoreGetManyRequest } from "../types/06_Store.js";
+import type { PendingOperations } from "./pendingOperations.js";
 import { raceWithSignal } from "./utils.js";
 
 /** DataLoader options exposed by Cache; result caching is always disabled. */
@@ -34,11 +35,14 @@ export class StoreReadBatcher<
     store: Store<Spec, Validators, Params>,
     options: ReadBatchOptions,
     cache: string,
+    /** Receives every Store call, so that the cache's `close()` waits for it. */
+    operations: PendingOperations,
   ) {
     this.#loader = new DataLoader(
       async (reads) => {
         const live = reads.filter(({ signal }) => !signal?.aborted);
         if (live.length === 0) return reads.map(() => []);
+        using _operation = operations.start();
         // Let a rejection propagate: DataLoader rejects every load in this
         // batch, while per-entry errors reject only their own loads.
         const results = await observeStoreRead(
@@ -102,7 +106,7 @@ export class StoreReadBatcher<
     );
   }
 
-  /** Start accepted reads before closing the store, without awaiting them. */
+  /** Starts the queued reads now, instead of when their schedule fires. */
   flushNow(): void {
     for (const dispatch of this.#scheduled) dispatch();
   }

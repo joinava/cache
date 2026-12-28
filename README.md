@@ -164,7 +164,7 @@ await Promise.all(visitIds.map((id) => getVisit({ id })));
 - **One `getMany` call takes at most 50 requests by default.** Set `maxBatchSize` to change this limit. Larger batches split into independent calls.
 - **Aborts stay per request.** The shared `getMany` call runs without a signal. A request whose signal aborts, while it waits or while its batch's query runs, rejects at once with the signal's reason and publishes no `read` message.
 - **A store failure is shared.** When a `getMany` call fails, every request in it rejects with the error, and each publishes its own `read-failed` message. The cause can be one request's input. For example, Postgres rejects a statement that binds an id with U+0000, so that id fails every request in its `getMany` call, including other callers' requests.
-- **`close()` starts the queued reads before it closes the store.** It does not wait for them to settle, as it does not wait for unbatched reads. The store's own close handles reads in flight.
+- **`close()` starts the queued reads at once.** It does not wait for their schedule. It then waits for every accepted read before it closes the store.
 - **The query runs in the first caller's async context.** The default scheduler captures the async context (for example, `AsyncLocalStorage` stores and the active tracing span) of the `get()` that opened the batch; a custom scheduler controls the dispatch context. So the query's span appears in that caller's trace only.
 - **The store answers with `getMany`.** Postgres uses the same SQL vary predicate for single and bulk reads, including null-as-absence. Empty stored `vary` matches every request and takes an equality fast path that skips scanning vary fields; null-only vary objects still use the general predicate. Both reject params that JSONB cannot represent, such as strings containing U+0000 or lone surrogates. One invalid request can fail other requests in the batch.
 
@@ -385,7 +385,11 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Store shutdown
 
-MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for its background work (the expiry sweep and the index build), and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
+`Cache.close()` rejects new operations, waits for every read, write and delete that it accepted, and then closes the store. Later reads and writes follow `onGetAfterClose` and `onStoreAfterClose`. It has no timeout, and repeated calls return the same result. It rejects only if the store's own `close()` does: a failed operation rejects for its own caller.
+
+Two caches over one store share its shutdown: the first `close()` closes the store for both. `SqliteStore` then rejects the other cache's operations. So close such caches together, once nothing uses either of them.
+
+MemoryStore stops its expiration timer. PostgresStore waits for its background work (the expiry sweep and the index build) and leaves the pool open, because the caller owns it. SqliteStore waits for its accepted worker tasks, checkpoints the database, and ends its workers. See [store shutdown details](docs/implementing-a-store.md#store-shutdown).
 
 ### Read timing and batching
 

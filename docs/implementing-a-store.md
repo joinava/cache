@@ -61,14 +61,14 @@ To handle this, call the exported `restoreInfinityInDirectives` helper on the pa
 
 ## Store shutdown
 
-Shutdown behavior depends on the store:
+Implement `close(): Promise<void>`. Release the resources that the store owns, to completion and without a deadline. If the caller supplied a resource, such as a database pool, leave it open. `[Symbol.asyncDispose]` is optional: `Cache` never calls it.
 
-| Store | Shutdown behavior | Pending operations |
+`Cache.close()` waits for every read, write and delete that the cache accepted, and then calls the store's `close()` once. So a store that is only used through one `Cache` has no operation in flight at that point. Code that uses a store directly must await its own operations:
+
+| Store | What `close()` does | Operations of code that uses the store directly |
 | --- | --- | --- |
-| MemoryStore | `close()` stops the expiration-cleanup timer. It does not clear entries or reject new operations. | Pending reads and writes continue. Close does not wait for them, so their promises can settle after close resolves. Reads still check entry expiration. |
-| PostgresStore | There is no `close()` method. `Symbol.asyncDispose()` waits for its background work: the expiry sweep and the index build. It does not close the pool, because the caller owns it. | Operations continue. Finish operations before shutting down the supplied pool, including writes still preparing or executing transaction batches. |
-| SqliteStore | `close()` rejects new operations, drains accepted reader tasks, enqueues a writer checkpoint/close task behind accepted writes, and closes the workers. | Accepted tasks normally finish. An explicit close timeout destroys both worker pools and rejects close. Outstanding tasks can reject. A rejected write promise alone does not establish whether its transaction committed before termination. |
+| MemoryStore | Stops the expiration-cleanup timer. It does not clear entries or reject new operations. | They continue, and `close()` does not wait for them. |
+| PostgresStore | Waits for its background work: the expiry sweep and the index build. It does not close the pool, because the caller owns it. | They continue, and `close()` does not wait for them. Finish them before you close the pool. |
+| SqliteStore | Rejects new operations, waits for the accepted worker tasks, checkpoints the database, and ends the workers. | Accepted ones finish. |
 
-SqliteStore's installed Piscina pools also have a 30-second graceful-close timeout. This limit applies even without an explicit store close timeout. SQLite shutdown drains worker tasks; it does not explicitly collect every public operation promise or its remaining result conversion. Await operation promises when their completion or errors matter.
-
-`Cache.close()` marks the cache closed and flushes accepted queued reads before invoking the store's shutdown method. It does not wait for all cache operations or producer calls to settle. Store shutdown behavior does not imply an ordering guarantee for overlapping mutations.
+Shutdown does not add an ordering guarantee for overlapping mutations.

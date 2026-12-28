@@ -310,7 +310,7 @@ export default class PostgresStore<
   private runningSweep: Promise<void> | undefined;
   /**
    * Background work that no caller waits for: the sweep and the index build
-   * for existing tables. `[Symbol.asyncDispose]` waits for it.
+   * for existing tables. `close()` waits for it.
    */
   private readonly backgroundTasks = new Set<Promise<void>>();
 
@@ -731,7 +731,7 @@ export default class PostgresStore<
     );
   }
 
-  /** Tracks a promise that never rejects, for `[Symbol.asyncDispose]`. */
+  /** Tracks a promise that never rejects, for `close()`. */
   private trackBackgroundTask(task: Promise<void>): void {
     this.backgroundTasks.add(task);
     void task.finally(() => this.backgroundTasks.delete(task));
@@ -779,17 +779,21 @@ export default class PostgresStore<
     }
   }
 
-  async [Symbol.asyncDispose]() {
+  async close(): Promise<void> {
     // The caller owns the pool and closes it. We only wait for background
     // work (the sweep and the index build), so it doesn't run on a closed
     // pool. Initialization can still add an index build, so wait for it
     // first, then until no task is left. That work never rejects; failures
     // are already logged.
-    this.logInfo("[Symbol.asyncDispose] called; waiting for background work");
+    this.logInfo("close called; waiting for background work");
     await this.ensureInitializedPromise.catch(() => undefined);
     while (this.backgroundTasks.size > 0) {
       await Promise.all(this.backgroundTasks);
     }
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    return this.close();
   }
 
   private getTableNameData(schemaName: string, tableName: string) {

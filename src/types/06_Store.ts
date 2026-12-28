@@ -212,20 +212,20 @@ export type Store<
    * if the store has a db client/connection passed in, it's up to the caller to
    * manage that.
    *
-   * Shutdown does not imply a uniform drain guarantee. MemoryStore only stops
-   * periodic cleanup. PostgresStore waits for its background work (expiry
-   * sweep, index build) and leaves the supplied pool open. SqliteStore drains accepted worker tasks
-   * unless shutdown fails or times out. Await operation promises when their
-   * completion or errors matter.
+   * It has no deadline. `Cache.close()` calls it once, after every operation
+   * that the cache accepted has settled. Code that uses a store directly gets
+   * no uniform drain guarantee: MemoryStore only stops periodic cleanup.
+   * PostgresStore waits for its background work (expiry sweep, index build)
+   * and leaves the supplied pool open. SqliteStore waits for its accepted
+   * worker tasks.
    */
-  [Symbol.asyncDispose](): Promise<void>;
+  close(): Promise<void>;
 
   /**
-   * Same as Symbol.asyncDispose, but with a timeout. If you implement both this
-   * and Symbol.asyncDispose, Symbol.asyncDispose should simply call close with
-   * a default timeout.
+   * Lets code that owns the store directly declare it with `await using`. It
+   * should only call `close()`. A `Cache` never calls it.
    */
-  close?(timeout?: number): Promise<void>;
+  [Symbol.asyncDispose]?(): Promise<void>;
 };
 
 /**

@@ -46,6 +46,7 @@ import {
   normalizeProducerResultResource,
   normalizeVary,
 } from "./utils/normalization.js";
+import { PendingOperations } from "./utils/pendingOperations.js";
 import * as entryUtils from "./utils/normalizedProducerResultResourceHelpers.js";
 import {
   classifyCacheEntries,
@@ -260,6 +261,9 @@ export default class Cache<
     | StoreReadBatcher<StoreSupportedTypes, Validators, Params>
     | undefined;
   #closed = false;
+  #closing: Promise<void> | undefined;
+  /** The accepted operations that `close()` waits for before it closes the store. */
+  readonly #operations = new PendingOperations();
   readonly #onGetAfterClose: "throw" | "act-empty";
   readonly #onStoreAfterClose: "throw" | "no-op";
   readonly #resourceTypeEntries: ResourceTypesEntries<RT>;
@@ -307,6 +311,7 @@ export default class Cache<
             this.#dataStore,
             options.batchReads ?? {},
             options.name,
+            this.#operations,
           )
         : undefined;
     this.#onGetAfterClose = options.onGetAfterClose ?? "throw";
@@ -468,6 +473,10 @@ export default class Cache<
       });
       return { validatable: [] };
     }
+
+    // Covers this method only. An aborted caller leaves before its batched
+    // Store read ends, so the read batcher registers that call itself.
+    using _operation = this.#operations.start();
 
     const now = new Date();
     const normalizedParams = this.normalizeParams(params);
@@ -636,6 +645,8 @@ export default class Cache<
       });
     }
 
+    using _operation = this.#operations.start();
+
     const now = new Date();
 
     // Prepare requests for the store's getMany method
@@ -757,6 +768,8 @@ export default class Cache<
       return [];
     }
 
+    using _operation = this.#operations.start();
+
     const now = new Date();
     const entriesWithTimes = data.map((it) => {
       const entry = normalizeProducerResultResource(
@@ -855,7 +868,7 @@ export default class Cache<
       return;
     }
 
-    return this.#dataStore.delete(id);
+    return this.#operations.track(this.#dataStore.delete(id));
   }
 
   /** Whether close has started; pending-write overlays must not bypass closure. */
@@ -863,20 +876,35 @@ export default class Cache<
     return this.#closed;
   }
 
-  public async close(timeout?: number) {
+  /**
+   * Stops accepting operations, waits for every accepted read, write and
+   * delete, and then closes the store. Later operations follow
+   * `onGetAfterClose` and `onStoreAfterClose`.
+   *
+   * It has no deadline: it waits as long as the store takes. Every call
+   * returns the result of the first one. It rejects only if the store's
+   * `close()` does. A failed operation rejects for its own caller.
+   *
+   * Close the producer wrappers over this cache first, because their accepted
+   * calls still read and write it.
+   */
+  public close(): Promise<void> {
+    if (this.#closing !== undefined) return this.#closing;
+
     this.#closed = true;
-    // A batched read that `get()` accepted before this call still runs: start
-    // the queued ones now, so that they are in flight when the store closes,
-    // as unbatched reads would be. Do not wait for them to settle. The store's
-    // own close handles reads in flight, and `timeout` bounds it.
+    // Start the queued reads now, so that no accepted `get()` waits for a
+    // `batchScheduleFn` that may never fire.
     this.#readBatcher?.flushNow();
-    return (
-      this.#dataStore.close?.(timeout) ?? this.#dataStore[Symbol.asyncDispose]()
-    );
+    this.#closing = (async () => {
+      await this.#operations.drain();
+      await this.#dataStore.close();
+    })();
+    return this.#closing;
   }
 
+  /** The same as {@link Cache.close}. */
   public async [Symbol.asyncDispose]() {
-    return this.close(60_000);
+    return this.close();
   }
 
   /**

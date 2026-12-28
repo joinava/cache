@@ -643,9 +643,8 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * persistence. Overlay hits and stale fallbacks expose the selected entry's
  * original write. A stale return excludes its background refresh write;
  * a successful foreground refresh exposes that refresh's write.
- * Store shutdown guarantees differ: SQLite drains its writer, while MemoryStore
- * and PostgresStore do not drain outstanding writes. Postgres callers own the
- * database connection and must await persistence before closing that connection.
+ * `Cache.close()` waits for the writes that have started. Postgres callers own
+ * the database connection, and must close the cache before that connection.
  *
  * @param options - The cache to wrap, plus the wrapping behaviour; see
  *   {@link WrapProducerOptions}. `options.cache` is where values returned by
