@@ -36,6 +36,7 @@ export {
   type CoveringProducer,
   type FailedPrimaryProducerResult,
   type RequestPairedProducerResult,
+  type ProducerCallOptions,
   type ResourceTypeProducer,
 } from "./05_Producer.js";
 export type {

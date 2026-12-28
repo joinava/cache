@@ -20,6 +20,7 @@ import type {
   ProducerResultResource,
   RequestPairedProducerResult,
 } from "../types/index.js";
+import type { ProducerCallOptions } from "../types/05_Producer.js";
 
 /**
  * One variant of a hashed-input cache: the `input` a resource type's values are
@@ -213,10 +214,9 @@ export type HashedInputProducerBuilder<
        */
       hashInput: (input: Input) => Id | Promise<Id>;
       produce: (
-        // `ReadonlyDeep` and no `AbortSignal`, for the reasons on
-        // `ResourceTypeProducer`: the input may be shared between collapsed
-        // callers, and the invocation forwards no signal.
+        // `ReadonlyDeep`, because collapsed callers may share the input.
         input: ReadonlyDeep<Input>,
+        options: ProducerCallOptions,
       ) => Promise<BuiltBranchResult<V, Name, Validators, Params, IdKeyedSpec>>;
     },
   ): HashedInputProducerBuilder<
@@ -260,7 +260,10 @@ type LooseBranchArg = {
    * wrapper that reads it (`wrapHashedInputProducer` re-reads the entries as
    * its local `LooseBulkBranch`), never to the chain.
    */
-  readonly produce: (input: never) => Promise<unknown>;
+  readonly produce: (
+    input: never,
+    options: ProducerCallOptions,
+  ) => Promise<unknown>;
 };
 
 /**
@@ -435,6 +438,7 @@ export type BulkHashedInputProducerBuilder<
       hashInput: (input: Input) => Id | Promise<Id>;
       produce: (
         inputs: readonly ReadonlyDeep<Input>[],
+        options: ProducerCallOptions,
       ) => Promise<
         readonly (
           | BuiltBranchResult<
@@ -606,6 +610,7 @@ export type LooseBranch<Input> = {
   hashInput: (input: Input) => string | Promise<string>;
   produce: (
     input: ReadonlyDeep<Input>,
+    options: ProducerCallOptions,
   ) => Promise<
     HashedInputProducerResult<Input, CacheSpec, AnyValidators, AnyParams>
   >;

@@ -37,6 +37,9 @@ const registry = {
 
 const emptyRequest = { params: {}, directives: {} } as const;
 
+/** Drives a built producer directly, as a client would when it is not closing. */
+const callOptions = { signal: new AbortController().signal };
+
 /**
  * Content, or the Error's message, per slot. Every slot is filled: a
  * sub-producer whose count disagrees with its slice rejects the invocation, so a
@@ -96,11 +99,14 @@ describe("bulkProducerByIdType", () => {
 
     // Interleaved so a positional-reassembly bug can't pass: each result must
     // land back on its OWN request's index.
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      callOptions,
+    );
     expect(slots(results)).to.deep.equal([
       "site-site:1",
       "biz-biz:1",
@@ -129,10 +135,13 @@ describe("bulkProducerByIdType", () => {
         })),
     });
 
-    const results = await producer([
-      { ...emptyRequest, id: "site:dup", params: { v: "a" } },
-      { ...emptyRequest, id: "site:dup", params: { v: "b" } },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:dup", params: { v: "a" } },
+        { ...emptyRequest, id: "site:dup", params: { v: "b" } },
+      ],
+      callOptions,
+    );
     expect(slots(results)).to.deep.equal([
       "site-site:dup#0",
       "site-site:dup#1",
@@ -156,11 +165,14 @@ describe("bulkProducerByIdType", () => {
 
     // Resolves rather than rejecting: a sub-producer's failure is per-request,
     // not an invocation failure.
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      callOptions,
+    );
     expect(results[0]).to.equal(boom);
     expect(results[2]).to.equal(boom);
     expect(slots(results)).to.deep.equal([
@@ -193,11 +205,14 @@ describe("bulkProducerByIdType", () => {
         })),
     });
 
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      callOptions,
+    );
 
     expect(results[0]).to.equal(boom);
     expect(results[2]).to.equal(boom);
@@ -218,7 +233,10 @@ describe("bulkProducerByIdType", () => {
       },
     });
 
-    const results = await producer([{ ...emptyRequest, id: "site:1" }]);
+    const results = await producer(
+      [{ ...emptyRequest, id: "site:1" }],
+      callOptions,
+    );
     const slot = results[0];
     expect(slot).to.be.instanceOf(Error);
     expect((slot as Error).message).to.match(
@@ -252,11 +270,14 @@ describe("bulkProducerByIdType", () => {
       business_slice: bizBulk,
     });
 
-    const [site1, biz1, site2] = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const [site1, biz1, site2] = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      callOptions,
+    );
     expect(site1).to.be.instanceOf(CacheContractError);
     expect((site1 as Error).message).to.match(
       /the "site_day" producer returned a result count \(1\) that does not match the number of requests in its slice \(2\)/,
@@ -281,7 +302,10 @@ describe("bulkProducerByIdType", () => {
       ],
     });
 
-    const [slot] = await producer([{ ...emptyRequest, id: "site:1" }]);
+    const [slot] = await producer(
+      [{ ...emptyRequest, id: "site:1" }],
+      callOptions,
+    );
     expect(slot).to.be.instanceOf(CacheContractError);
     expect((slot as Error).message).to.match(
       /the "site_day" producer returned a result count \(2\) that does not match the number of requests in its slice \(1\)/,
@@ -298,7 +322,10 @@ it("fails the slice of a null branch result with a package contract violation", 
   const producer = bulkProducerByIdType(registry, {
     item: async () => null as never,
   });
-  const [slot] = await producer([{ id: "a", params: {}, directives: {} }]);
+  const [slot] = await producer(
+    [{ id: "a", params: {}, directives: {} }],
+    callOptions,
+  );
   assert.ok(slot instanceof CacheContractError);
 });
 

@@ -105,17 +105,21 @@ describe("wrapProducer", () => {
   it("should call the fetcher at first", async () => {
     await sut({ id: "myUrl" });
     expect(fetcher.mock.callCount()).to.eq(1);
-    expect(fetcher.mock.calls[0]?.arguments).to.deep.eq([
-      { id: "myUrl", params: {}, directives: {} },
-    ]);
+    expect(fetcher.mock.calls[0]?.arguments[0]).to.deep.eq({
+      id: "myUrl",
+      params: {},
+      directives: {},
+    });
   });
 
   it("should add supplemental resources to the cache", async () => {
     await sut({ id: "myUrl" });
     expect(fetcher.mock.callCount()).to.eq(1);
-    expect(fetcher.mock.calls[0]?.arguments).to.deep.eq([
-      { id: "myUrl", params: {}, directives: {} },
-    ]);
+    expect(fetcher.mock.calls[0]?.arguments[0]).to.deep.eq({
+      id: "myUrl",
+      params: {},
+      directives: {},
+    });
 
     const res = await sut({ id: "s", params: { dummy: true } });
     expect(fetcher.mock.callCount()).to.eq(1);

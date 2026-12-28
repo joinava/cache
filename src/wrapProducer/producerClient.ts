@@ -58,6 +58,7 @@ import {
   type BatchOptions,
   type SharedOutcome,
 } from "@zingage/scheduling";
+import { ClientShutdown, type CloseOptions } from "./clientShutdown.js";
 import {
   createProducerScheduler,
   type ProducerRequest,
@@ -79,7 +80,11 @@ import {
   raceWithSignal,
 } from "../utils/utils.js";
 import type { SpecForId } from "../types/00_CacheSpec.js";
-import type { LooseAnswerFor, LooseRequestFor } from "../types/05_Producer.js";
+import type {
+  LooseAnswerFor,
+  LooseRequestFor,
+  ProducerCallOptions,
+} from "../types/05_Producer.js";
 import { coveredTypes } from "../types/index.js";
 import {
   msSince,
@@ -439,7 +444,7 @@ export type WrappedProducerClient<
       options?: WrappedReadOptions,
     ): Promise<SlotResults<RT, Validators, Params, Requests, never>>;
   };
-  close: () => Promise<void>;
+  close: (options?: CloseOptions) => Promise<void>;
 };
 
 /**
@@ -553,6 +558,7 @@ export type ProducerBinding<
    */
   call: (
     requests: readonly ReachesProducerAsIs<LooseRequestFor<RT, Params>>[],
+    options: ProducerCallOptions,
   ) => Promise<readonly (LooseAnswerFor<RT, Validators, Params> | Error)[]>;
   /**
    * The accumulation settings of a producer that takes batches. Undefined
@@ -957,10 +963,7 @@ export function createProducerClient<
       );
     return stored;
   };
-  // `closed` rejects new calls from the first close(). `closing` lets a
-  // repeated close() share one drain.
-  let closed = false;
-  let closing: Promise<void> | undefined;
+  const shutdown = new ClientShutdown();
 
   // Suppose the caller is requesting a resource, and we're already in the
   // process of requesting that resource from the producer, and our pending
@@ -1041,6 +1044,9 @@ export function createProducerClient<
     keyOf: ({ request }) =>
       producerWorkKey(request, (params) => cache.normalizeParams(params)),
     invoke: async (items, { autoBatched }) => {
+      // Work that a cutoff finds waiting fails here, without a producer call
+      // or a `produce` message.
+      shutdown.throwIfCutOff();
       const callStartedAt = performanceNow();
       let answers: readonly (Answer | Error)[];
 
@@ -1059,7 +1065,15 @@ export function createProducerClient<
         );
 
       try {
-        answers = await call(items.map((item) => item.input.work.request));
+        // A cutoff ends this at once, also when the producer ignores its
+        // signal. That frees the call's slot, so that waiting work reaches the
+        // check above, and it keeps a late result out of the Store.
+        answers = await shutdown.run(() =>
+          call(
+            items.map((item) => item.input.work.request),
+            shutdown.producerOptions,
+          ),
+        );
 
         assertOneResultPerRequest(answers, items.length);
       } catch (error) {
@@ -1519,7 +1533,7 @@ export function createProducerClient<
       startedAt: PerformanceNow,
     ) => Promise<T>,
   ): Promise<T> => {
-    if (closed) {
+    if (shutdown.closed) {
       return Promise.reject(
         new CacheContractError("Producer wrapper is closed"),
       );
@@ -1551,23 +1565,16 @@ export function createProducerClient<
       admit(callOptions, (options, startedAt) =>
         runMany(requests, options, startedAt),
       ),
-    close: () => {
-      if (closing) return closing;
-
-      closed = true;
-      // Accepted calls still join or start work after this point, so only
-      // flush now, and close the scheduler once they finish.
-      scheduler.flush();
-
-      closing = (async () => {
+    close: (closeOptions?: CloseOptions) =>
+      shutdown.close(closeOptions, async () => {
+        // Accepted calls still join or start work after this point, so only
+        // flush now, and close the scheduler once they finish.
+        scheduler.flush();
         await calls.drain();
         await pipelines.drain();
         await scheduler.close();
         await writes.drain();
-      })();
-
-      return closing;
-    },
+      }),
   } as WrappedProducerClient<RT, Covered, Validators, Params>;
 }
 

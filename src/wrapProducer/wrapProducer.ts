@@ -24,6 +24,7 @@ import {
 } from "./wrapBulkProducer.js";
 import { wrapSingleProducer } from "./wrapSingleProducer.js";
 
+export type { CloseOptions } from "./clientShutdown.js";
 export type {
   MaybeOnlyIfCachedCallOptions,
   OnlyIfCached,
@@ -118,14 +119,14 @@ export type WrapProducerOptions<
  *
  * The signal is forwarded to the cache read, so the store read can be
  * aborted. If the signal fires before the cache read completes, the call
- * throws without contacting the producer. No signal reaches the producer,
- * because one producer invocation may serve other callers who have not
- * aborted. Producers accordingly take no `options` parameter at all (see
- * `ResourceTypeProducer`). The caller's wait for the producer result is
+ * throws without contacting the producer. The signal does not reach the
+ * producer, because one producer invocation may serve other callers who have
+ * not aborted. The signal that a producer does get reports only a cut-off
+ * shutdown (see `ProducerCallOptions`). The caller's wait for the producer result is
  * instead raced against the signal, so the caller can bail out immediately.
  * Bailing out does not prevent the result of dispatched work from being
  * stored, so that work is never wasted. The trade-off is that the producer
- * cannot observe the signal to cancel its own in-progress work (for example,
+ * cannot observe the caller's signal to cancel its own in-progress work (for example,
  * an outgoing HTTP request).
  *
  * Produced values return before their writes finish. Eligible primary and
@@ -146,7 +147,10 @@ export type WrapProducerOptions<
  *
  * Close clients before their Cache and externally owned dependencies. close()
  * rejects new calls, flushes queues, and drains accepted pipelines, background
- * refreshes, and writes. It takes no timeout and does not replay operation errors.
+ * refreshes, and writes. It does not replay operation errors. It waits for slow
+ * producers without a limit, unless you pass a signal: close({ signal }) cuts
+ * producer work off when the signal aborts, and then rejects (see
+ * `CloseOptions`).
  * Await onStore separately when successful persistence matters.
  *
  * @param options - The cache to wrap, the wrapping behavior (see

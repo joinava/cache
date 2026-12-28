@@ -30,7 +30,11 @@ import {
   type CoveringProducer,
   type ResourceTypeProducer,
 } from "../types/index.js";
-import type { LooseProducer, LooseRequestFor } from "../types/05_Producer.js";
+import type {
+  LooseProducer,
+  LooseRequestFor,
+  ProducerCallOptions,
+} from "../types/05_Producer.js";
 
 /**
  * Why an id could not be routed to one of a by-id-type producer's covered
@@ -240,7 +244,10 @@ export function producerByIdType<
 
   type LooseRequest = LooseRequestFor<RT, Params>;
 
-  const dispatchingProducer = async (req: LooseRequest) => {
+  const dispatchingProducer = async (
+    req: LooseRequest,
+    options: ProducerCallOptions,
+  ) => {
     // Throws UnroutableIdError when the id doesn't classify to exactly one
     // covered type. Unreachable through `wrapProducer` unless the registry here
     // disagrees with the cache's; reachable whenever the returned producer is
@@ -251,7 +258,7 @@ export function producerByIdType<
       coveredResourceTypes,
       req.id,
     );
-    return subProducer(req);
+    return subProducer(req, options);
   };
 
   // SAFETY: the dispatching function is id-erased internally (see

@@ -31,6 +31,8 @@ import type {
   FailedPrimaryProducerResult,
   RequestPairedProducerResult,
 } from "../types/index.js";
+import type { ProducerCallOptions } from "../types/05_Producer.js";
+import { ClientShutdown, type CloseOptions } from "./clientShutdown.js";
 import {
   builtBranches,
   type HashedInputProducer,
@@ -348,7 +350,7 @@ type WrappedHashedInputProducer<
         | Error;
     }>;
   };
-  close: () => Promise<void>;
+  close: (options?: CloseOptions) => Promise<void>;
 };
 
 /** Preserve the branch result selected by each original input. */
@@ -425,7 +427,7 @@ type WrappedHashedBranches<
         | Error;
     }>;
   };
-  close: () => Promise<void>;
+  close: (options?: CloseOptions) => Promise<void>;
 };
 
 /**
@@ -542,7 +544,9 @@ function checkMintedId(
 function branchEntriesFor(
   hashedInputProducer: HashedInputProducer<HashedInputProducerMeta> | undefined,
   hashInput: ((input: never) => string | Promise<string>) | undefined,
-  produce: ((input: never) => Promise<unknown>) | undefined,
+  produce:
+    | ((input: never, options: ProducerCallOptions) => Promise<unknown>)
+    | undefined,
 ): readonly (readonly [string | undefined, LooseBranch<never>])[] {
   if (hashedInputProducer !== undefined) {
     return hashedInputProducer[builtBranches].entries;
@@ -596,6 +600,7 @@ export function wrapHashedInputProducer<
     producerBatching?: never;
     produce: (
       input: ReadonlyDeep<Input>,
+      options: ProducerCallOptions,
     ) => Promise<
       HashedInputProducerResult<
         Input,
@@ -633,6 +638,7 @@ export function wrapHashedInputProducer<
     hashInput: (input: Input) => MintedId | Promise<MintedId>;
     produceMany: (
       inputs: readonly ReadonlyDeep<Input>[],
+      options: ProducerCallOptions,
     ) => Promise<
       readonly (
         | HashedInputProducerResult<
@@ -653,10 +659,13 @@ export function wrapHashedInputProducer(
   options: WrapProducerOptions<ResourceTypes, AnyValidators, AnyParams> & {
     hashInput?: (input: never) => string | Promise<string>;
     produce?:
-      | ((input: never) => Promise<unknown>)
+      | ((input: never, options: ProducerCallOptions) => Promise<unknown>)
       | HashedInputProducer<HashedInputProducerMeta>;
     produceMany?:
-      | ((inputs: readonly never[]) => Promise<unknown>)
+      | ((
+          inputs: readonly never[],
+          options: ProducerCallOptions,
+        ) => Promise<unknown>)
       | HashedInputProducer<HashedInputProducerMeta>;
   },
 ): unknown {
@@ -681,7 +690,10 @@ export function wrapHashedInputProducer(
     descriptor,
     hashInput,
     descriptor === undefined
-      ? (primitive as (input: never) => Promise<unknown>)
+      ? (primitive as (
+          input: never,
+          options: ProducerCallOptions,
+        ) => Promise<unknown>)
       : undefined,
   );
 
@@ -724,15 +736,20 @@ export function wrapHashedInputProducer(
   // request objects it receives (see `inputByRequest`) and hands them to the
   // branch's `produce`.
   const internalSingle =
-    (branch: LooseBranch<never>) => async (request: { readonly id: string }) =>
-      hashSupplementals(await branch.produce(inputFor(request)));
+    (branch: LooseBranch<never>) =>
+    async (request: { readonly id: string }, options: ProducerCallOptions) =>
+      hashSupplementals(await branch.produce(inputFor(request), options));
 
   const internalBulk =
     (branch: LooseBranch<never>) =>
-    async (requests: readonly { readonly id: string }[]) => {
+    async (
+      requests: readonly { readonly id: string }[],
+      options: ProducerCallOptions,
+    ) => {
       // The descriptor capability check proves this erased branch receives a batch.
       const producer = branch.produce as unknown as (
         inputs: readonly never[],
+        options: ProducerCallOptions,
       ) => Promise<
         readonly (
           | HashedInputProducerResult<
@@ -745,7 +762,7 @@ export function wrapHashedInputProducer(
         )[]
       >;
 
-      const results = await producer(requests.map(inputFor));
+      const results = await producer(requests.map(inputFor), options);
       if (!Array.isArray(results) || results.length !== requests.length) {
         throw new CacheContractError(
           "Producer result count must match request count",
@@ -824,8 +841,7 @@ export function wrapHashedInputProducer(
 
   const calls = new PendingPromisesTracker();
   const admissions = new PendingPromisesTracker();
-  let closed = false;
-  let closing: Promise<void> | undefined;
+  const shutdown = new ClientShutdown();
 
   const run = async (
     inputs: readonly never[],
@@ -844,9 +860,16 @@ export function wrapHashedInputProducer(
       input,
       branch: findBranch("wrapHashedInputProducer", branchEntries, input),
     }));
-    const ids = await Promise.all(
-      routed.map(({ input, branch: [, branch] }) =>
-        hashingTasks.track(hashLimit(async () => branch.hashInput(input))),
+    const ids = await shutdown.run(() =>
+      Promise.all(
+        routed.map(({ input, branch: [, branch] }) =>
+          hashingTasks.track(
+            hashLimit(async () => {
+              shutdown.throwIfCutOff();
+              return branch.hashInput(input);
+            }),
+          ),
+        ),
       ),
     );
     signal?.throwIfAborted();
@@ -882,7 +905,7 @@ export function wrapHashedInputProducer(
     inputs: readonly never[],
     callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
-    if (closed) {
+    if (shutdown.closed) {
       return Promise.reject(
         new CacheContractError("Producer wrapper is closed"),
       );
@@ -905,22 +928,24 @@ export function wrapHashedInputProducer(
   return {
     get: getFromGetMany(getMany),
     getMany,
-    close: () => {
-      if (closing) return closing;
+    close: (closeOptions?: CloseOptions) =>
+      shutdown.close(closeOptions, async () => {
+        // Hashing runs user code, so a cutoff ends the wait for it too.
+        const drainHashing = () =>
+          shutdown.settledOrCutOff(hashingTasks.drain());
 
-      closed = true;
-
-      // Finish hashing and admission before closing the underlying producer client.
-      closing = (async () => {
+        // Finish hashing and admission before closing the underlying producer
+        // client. A cutoff makes both finish at once.
         await admissions.drain();
-        await hashingTasks.drain();
-        await wrapped.close();
-        await hashingTasks.drain();
+        await drainHashing();
+        const [closed] = await Promise.allSettled([
+          wrapped.close({ signal: shutdown.signal }),
+        ]);
+        await drainHashing();
         await calls.drain();
-      })();
-
-      return closing;
-    },
+        // The underlying client rejects when the cutoff ended its work.
+        if (closed.status === "rejected") throw closed.reason;
+      }),
   };
 }
 

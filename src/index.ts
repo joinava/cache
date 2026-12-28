@@ -67,6 +67,7 @@ export {
 } from "./wrapProducer/wrapHashedInputProducer.js";
 export {
   default as wrapProducer,
+  type CloseOptions,
   type MaybeOnlyIfCachedCallOptions,
   type OnlyIfCachedCallOptions,
   type OnlyIfCachedOffCallOptions,
