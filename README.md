@@ -1,5 +1,13 @@
 # cache
 
+## Install
+
+The package needs Node.js 26 or later. Install its required peer dependency, `@zingage/errors`, with it:
+
+```sh
+npm install @zingage/cache @zingage/errors
+```
+
 ## Package Contents
 
 This package provides a class, [`Cache`](./src/cache/Cache.ts), that implements caching using a model inspired by [HTTP's](https://datatracker.ietf.org/doc/html/rfc9111). The HTTP model is already incredibly powerful, and this class generalizes and extends it further in some ways.

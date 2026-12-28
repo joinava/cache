@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { describe, it, mock } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { isSchedulingContractError } from "@zingage/scheduling";
 
 import {
   cacheOver,
@@ -963,7 +964,7 @@ describe("maxConcurrentStoreReads", suiteOptions, () => {
   it("rejects a limit that is not a positive integer", () => {
     assert.throws(
       () => cacheOver(spiedStore().store, { maxConcurrentStoreReads: 0 }),
-      TypeError,
+      isSchedulingContractError,
     );
   });
 });

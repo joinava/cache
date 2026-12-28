@@ -2,7 +2,7 @@ import { expect } from "chai";
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 
-import { SchedulingContractError } from "@zingage/scheduling";
+import { schedulingErrorVocabulary } from "@zingage/scheduling";
 import { setTimeout as delay } from "timers/promises";
 import { staleWhileRevalidating } from "../../test/v2AcceptanceHelpers.js";
 import Cache from "../cache/Cache.js";
@@ -389,8 +389,11 @@ describe("wrapProducer", () => {
       expect(res.content).to.eq("test");
     });
 
-    it("rethrows a SchedulingContractError from the cache read instead of calling the producer", async () => {
-      const contractError = new SchedulingContractError("broken read");
+    it("rethrows a contract error of @zingage/scheduling from the cache read instead of calling the producer", async () => {
+      const contractError =
+        schedulingErrorVocabulary.types.SCHEDULING_WAIT_RESUMED_EARLY({
+          message: "broken read",
+        });
       mockCache.get = async () => {
         throw contractError;
       };
@@ -427,8 +430,11 @@ describe("wrapProducer", () => {
     });
   });
 
-  it("rethrows a SchedulingContractError from the producer instead of serving the if-error entry", async () => {
-    const contractError = new SchedulingContractError("broken producer");
+  it("rethrows a contract error of @zingage/scheduling from the producer instead of serving the if-error entry", async () => {
+    const contractError =
+      schedulingErrorVocabulary.types.SCHEDULING_WAIT_RESUMED_EARLY({
+        message: "broken producer",
+      });
     const produce = mock.fn(async () => {
       if (produce.mock.callCount() > 0) throw contractError;
       return {

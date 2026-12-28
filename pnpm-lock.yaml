@@ -12,8 +12,8 @@ importers:
   .:
     dependencies:
       '@zingage/scheduling':
-        specifier: ^1.4.0
-        version: 1.4.0
+        specifier: ^2.0.0
+        version: 2.0.0(@zingage/errors@2.2.1)
       debug:
         specifier: ^4.4.1
         version: 4.4.3
@@ -57,6 +57,9 @@ importers:
       '@types/pg':
         specifier: ^8.15.4
         version: 8.16.0
+      '@zingage/errors':
+        specifier: ^2.2.1
+        version: 2.2.1
       chai:
         specifier: ^5.2.1
         version: 5.3.3
@@ -389,9 +392,14 @@ packages:
   '@types/pg@8.16.0':
     resolution: {integrity: sha512-RmhMd/wD+CF8Dfo+cVIy3RR5cl8CyfXQ0tGgW6XBL8L4LM/UTEbNXYRbLwU6w+CgrKBNbrQWt4FUtTfaU5jSYQ==}
 
-  '@zingage/scheduling@1.4.0':
-    resolution: {integrity: sha512-7OWUoVIP4L88EV2zhiATv16nV8uzFmrR/AuxmPm7LaNXNfPeFhKgtCSQ/3rIelsSfidM5KKDWLslmbh73b2rEA==}
+  '@zingage/errors@2.2.1':
+    resolution: {integrity: sha512-wUl+8V5PHvkbldS65q8o2YHzWzhj7nD+hbqtlZV0juuZBu32LzXZAI30RLQyV76JrU+TTmmQD0ojeclGM2yzGg==}
+
+  '@zingage/scheduling@2.0.0':
+    resolution: {integrity: sha512-5u/5A4COUs5Ipb9rx3jRiG+MkiHfty32CfeOUmVMtLMdz1Fe4ewyXjy5Nn+OAKd1ZC2Vgs1uFP9UVXp+I1N30Q==}
     engines: {node: '>=26.0.0'}
+    peerDependencies:
+      '@zingage/errors': ^2.2.1
 
   assertion-error@2.0.1:
     resolution: {integrity: sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA==}
@@ -705,6 +713,9 @@ packages:
     resolution: {integrity: sha512-4LCcse/U2MHZ63HAJVE+v71o7yOdIe4cZ70Wpf8D/IyjDKYQLV5GD46B+hSTjJsvV5PztjvHoU580EftxjDZFQ==}
     engines: {node: '>=12.20'}
 
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
+
 snapshots:
 
   '@dotenvx/dotenvx@1.51.4':
@@ -905,8 +916,16 @@ snapshots:
       pg-protocol: 1.11.0
       pg-types: 2.2.0
 
-  '@zingage/scheduling@1.4.0':
+  '@zingage/errors@2.2.1':
     dependencies:
+      es-toolkit: 1.47.1
+      type-fest: 5.4.1
+      type-party: 0.10.2
+      zod: 4.6.7
+
+  '@zingage/scheduling@2.0.0(@zingage/errors@2.2.1)':
+    dependencies:
+      '@zingage/errors': 2.2.1
       debug: 4.4.3
       es-toolkit: 1.47.1
       type-fest: 5.4.1
@@ -1185,3 +1204,5 @@ snapshots:
   xtend@4.0.2: {}
 
   yocto-queue@1.2.2: {}
+
+  zod@4.6.7: {}

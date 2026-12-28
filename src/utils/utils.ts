@@ -1,5 +1,5 @@
 import {
-  SchedulingContractError,
+  isSchedulingContractError,
   TimeSliceBudget,
   timeSlicedForEach,
   timeSlicedMap,
@@ -158,16 +158,13 @@ export class CacheContractError extends Error {
 
 /**
  * Whether `error` reports a broken contract. A {@link CacheContractError} comes
- * from this package. A `SchedulingContractError` comes from the
+ * from this package. A `SCHEDULING_CONTRACT_VIOLATED` error comes from the
  * `@zingage/scheduling` primitives that the cache uses. Both must propagate,
  * and neither may become an operational slot error or a fallback.
  */
-export function isContractError(
-  error: unknown,
-): error is CacheContractError | SchedulingContractError {
+export function isContractError(error: unknown): boolean {
   return (
-    error instanceof CacheContractError ||
-    error instanceof SchedulingContractError
+    error instanceof CacheContractError || isSchedulingContractError(error)
   );
 }
 

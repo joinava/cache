@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { setImmediate as nextTurn } from "node:timers/promises";
+import { isSchedulingContractError } from "@zingage/scheduling";
 
 import { cacheOver, spiedStore, suiteOptions } from "../../test/fixtures.js";
 import {
@@ -278,7 +279,7 @@ describe("maxConcurrentProducerCalls", suiteOptions, () => {
           produce: gatedProducer().single,
           maxConcurrentProducerCalls: 1.5,
         }),
-      TypeError,
+      isSchedulingContractError,
     );
   });
 });

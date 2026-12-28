@@ -7,10 +7,17 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 ### Breaking changes
 
 - The package needs Node.js 26 or later (before: 24.3 or later), because
-  `@zingage/scheduling` 1.4.0 needs it.
+  `@zingage/scheduling` 2.0.0 needs it.
+- `@zingage/errors` 2.2.1 or later (below 3) is a required peer dependency,
+  because `@zingage/scheduling` needs the app's one copy of it.
+- An option that `@zingage/scheduling` rejects, such as `maxBatchSize: 0` or
+  `maxConcurrentProducerCalls: 1.5`, throws its `SCHEDULING_INVALID_ARGUMENT`
+  error. To read this package's errors by type, add
+  `schedulingErrorVocabulary` from `@zingage/scheduling` to your
+  `makeErrorHelpers` call.
 - The package no longer exports `collapsedTaskCreator`. Import
   `wrapWithTaskCollapsing` from `@zingage/scheduling` instead. It has the same
-  semantics. It rejects with a `SchedulingContractError` when its task
+  semantics. It rejects with a `SCHEDULING_KEY_ALREADY_STARTING` error when its task
   creator synchronously calls it again with the same key, instead of
   recursing without end. For collapsing with cancellation, use
   `CollapsedTaskCreator` from `@zingage/scheduling`.

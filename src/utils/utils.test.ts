@@ -9,7 +9,7 @@ import { singleTypeCacheOptions } from "../cache/singleTypeCacheOptions.js";
 import MemoryStore from "../stores/MemoryStore/MemoryStore.js";
 import type { CacheSpec } from "../types/00_CacheSpec.js";
 import { normalizeParams } from "./normalization.js";
-import { SchedulingContractError } from "@zingage/scheduling";
+import { schedulingErrorVocabulary } from "@zingage/scheduling";
 import { setImmediate as nextTurn } from "node:timers/promises";
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -165,10 +165,13 @@ describe("raw Store adapters", () => {
     );
   });
 
-  it("rejects a bulk read that throws a SchedulingContractError instead of converting it to slots", async (t) => {
+  it("rejects a bulk read that throws a contract error of @zingage/scheduling instead of converting it to slots", async (t) => {
     const store = bulkMemoryStore();
     t.after(async () => await store.close());
-    const contractError = new SchedulingContractError("broken batch");
+    const contractError =
+      schedulingErrorVocabulary.types.SCHEDULING_WAIT_RESUMED_EARLY({
+        message: "broken batch",
+      });
     t.mock.method(store, "getMany", async () => {
       throw contractError;
     });
@@ -178,9 +181,12 @@ describe("raw Store adapters", () => {
     );
   });
 
-  it("rejects a single read that throws a SchedulingContractError instead of converting it to a slot", async () => {
+  it("rejects a single read that throws a contract error of @zingage/scheduling instead of converting it to a slot", async () => {
     const memory = new MemoryStore<CacheSpec<string, string>>();
-    const contractError = new SchedulingContractError("broken single read");
+    const contractError =
+      schedulingErrorVocabulary.types.SCHEDULING_WAIT_RESUMED_EARLY({
+        message: "broken single read",
+      });
     const store = {
       get: async () => {
         throw contractError;
