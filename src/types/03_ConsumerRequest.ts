@@ -67,6 +67,9 @@ export type PartialReadonlyConsumerRequest<
  *   consumer will accept if the cache is unable to reach the origin to
  *   revalidate. Must be >= `whileRevalidate`.
  *
+ * As for the producer's `maxStale`, each limit is exclusive: a limit of N admits
+ * staleness below N seconds, so a limit of 0 admits no stale entry.
+ *
  * (If it's not the case that withoutRevalidation <= whileRevalidate <= ifError,
  * each number in violation of the inequality will be treated as though its
  * value were the same as the number before it.)

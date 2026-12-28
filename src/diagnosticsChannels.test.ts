@@ -41,8 +41,10 @@ import {
   type CacheFetchMessage,
   type CacheProduceMessage,
   type CacheReadMessage,
+  type CacheStoreEntryComparison,
   type CacheStoreEntryMessage,
   type ResourceTypes,
+  type StoreEntryResult,
 } from "./index.js";
 
 /**
@@ -519,6 +521,60 @@ describe("diagnostics channels (§6.5)", () => {
   });
 
   describe("fetch channel (§6.5.2)", () => {
+    [
+      { label: "produce", bulk: false },
+      { label: "produceMany", bulk: true },
+    ].forEach(({ label, bulk }) => {
+      it(`${label}: every cache-served disposition reports the served entry's age, counted from its birth date`, async () => {
+        const { name, cache } = makeHarness("fetch-served-age");
+        // Each was already 20s old when its producer returned it, 10s ago.
+        const stored = { content: "v", date: secondsAgo(10), initialAge: 20 };
+        await cache.store([
+          { ...stored, id: "site:fresh", directives: freshFor100 },
+          { ...stored, id: "site:swr", directives: swrWindowDirectives },
+          {
+            ...stored,
+            id: "site:if-error",
+            directives: ifErrorWindowDirectives,
+          },
+        ]);
+        const capture = captureChannels(name);
+        const failing = async () => {
+          throw new Error("origin down");
+        };
+        const client = bulk
+          ? wrapProducer({
+              cache,
+              produceMany: bulkProducerByIdType(cache.resourceTypes, {
+                site_day: async (reqs) =>
+                  reqs.map(() => new Error("origin down")),
+              }),
+            })
+          : wrapProducer({
+              cache,
+              produce: producerByIdType(cache.resourceTypes, {
+                site_day: failing,
+              }),
+            });
+        const ids = ["site:fresh", "site:swr", "site:if-error"] as const;
+        try {
+          await client.getMany(ids.map((id) => ({ id })));
+          const byId = new Map(capture.fetch.map((m) => [m.resourceId, m]));
+          expect(ids.map((id) => byId.get(id)?.disposition)).to.deep.equal([
+            "served-from-cache",
+            "served-stale-while-revalidating",
+            "served-stale-after-error",
+          ]);
+          ids.forEach((id) => {
+            expect(byId.get(id)?.age).to.be.within(30, 35);
+          });
+        } finally {
+          capture.stop();
+          await cache.close();
+        }
+      });
+    });
+
     it("served-from-cache: a hit settles the fetch without producer contact", async () => {
       const { name, cache } = makeHarness("fetch-hit");
       await cache.store([
@@ -1092,13 +1148,19 @@ describe("diagnostics channels (§6.5)", () => {
         produce: producerByIdType(cache.resourceTypes, { site_day: producer }),
       });
       try {
-        const first = getSite.get({ id: "site:a" });
+        // Directives are part of the collapse key, so the one set that the
+        // produce message carries is true of the rider too.
+        const directives = { maxAge: 60 };
+        const first = getSite.get({ id: "site:a", directives });
         await waitUntil(
           () => producer.mock.callCount() === 1,
           "the initiator's invocation starting",
           10_000,
         );
-        const second = getSite.get({ id: "site:a" });
+        const second = getSite.get({
+          id: "site:a",
+          directives: { maxAge: 60 },
+        });
         // The rider publishes its own read BEFORE consulting the collapse
         // registry, so once its read is visible the attach has already
         // happened -- on an invocation the gate guarantees is still
@@ -1136,7 +1198,9 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           autoBatched: false,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: "site:a" }],
+          requests: [
+            { resourceType: "site_day", resourceId: "site:a", directives },
+          ],
           collapsedRequestCount: 1,
           outcome: "success",
         });
@@ -1149,6 +1213,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -1157,6 +1222,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: true,
@@ -1416,7 +1482,11 @@ describe("diagnostics channels (§6.5)", () => {
         expect(capture.read[0]?.resourceType).to.equal("visits");
         expect(capture.fetch[0]?.resourceType).to.equal("visits");
         expect(capture.produce[0]?.requests).to.deep.equal([
-          { resourceType: "visits", resourceId: "no-structure-at-all" },
+          {
+            resourceType: "visits",
+            resourceId: "no-structure-at-all",
+            directives: {},
+          },
         ]);
         expect(capture.storeEntry[0]?.resourceType).to.equal("visits");
       } finally {
@@ -1975,9 +2045,15 @@ describe("diagnostics channels (§6.5)", () => {
         }),
       });
       try {
+        // One batch, a different set of directives per element.
+        const siteDirectives = { maxAge: 60 };
+        const bizDirectives = {
+          maxAge: 600,
+          maxStale: { withoutRevalidation: 5, whileRevalidate: 5, ifError: 5 },
+        };
         const results = await getBulk.getMany([
-          { id: "site:a" },
-          { id: "biz:b" },
+          { id: "site:a", directives: siteDirectives },
+          { id: "biz:b", directives: bizDirectives },
           { id: "site:c" },
         ]);
 
@@ -2012,9 +2088,17 @@ describe("diagnostics channels (§6.5)", () => {
         expect(capture.produce[0]?.trigger).to.equal("miss");
         expect(capture.produce[0]?.outcome).to.equal("success");
         expect(capture.produce[0]?.requests).to.deep.equal([
-          { resourceType: "site_day", resourceId: "site:a" },
-          { resourceType: "business_slice", resourceId: "biz:b" },
-          { resourceType: "site_day", resourceId: "site:c" },
+          {
+            resourceType: "site_day",
+            resourceId: "site:a",
+            directives: siteDirectives,
+          },
+          {
+            resourceType: "business_slice",
+            resourceId: "biz:b",
+            directives: bizDirectives,
+          },
+          { resourceType: "site_day", resourceId: "site:c", directives: {} },
         ]);
 
         // One read and one fetch per request element.
@@ -2025,6 +2109,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "business_slice",
           resourceId: "biz:b",
+          directives: bizDirectives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -2033,6 +2118,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: "site:a",
+          directives: siteDirectives,
           disposition: "served-from-producer",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -2108,8 +2194,8 @@ describe("diagnostics channels (§6.5)", () => {
         expect(
           sortByResourceId(capture.produce[0]?.requests ?? []),
         ).to.deep.equal([
-          { resourceType: "site_day", resourceId: "site:bad" },
-          { resourceType: "site_day", resourceId: "site:ok" },
+          { resourceType: "site_day", resourceId: "site:bad", directives: {} },
+          { resourceType: "site_day", resourceId: "site:ok", directives: {} },
         ]);
       } finally {
         capture.stop();
@@ -2360,6 +2446,7 @@ describe("diagnostics channels (§6.5)", () => {
       const { name, cache } = makeHarness("store-entry-basic");
       const capture = captureChannels(name);
       const vary = { someParam: "someValue" };
+      const base = Date.now();
       try {
         await cache.store([
           {
@@ -2368,6 +2455,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v1",
             validators: { contentHash: "a" },
             directives: freshFor100,
+            date: new Date(base - 20_000),
           },
         ]);
         await cache.store([
@@ -2377,6 +2465,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v1",
             validators: { contentHash: "a" },
             directives: freshFor100,
+            date: new Date(base - 10_000),
           },
         ]);
         await cache.store([
@@ -2386,6 +2475,7 @@ describe("diagnostics channels (§6.5)", () => {
             content: "v2",
             validators: { contentHash: "b" },
             directives: freshFor100,
+            date: new Date(base),
           },
         ]);
 
@@ -2405,6 +2495,7 @@ describe("diagnostics channels (§6.5)", () => {
             vary,
             validators: { contentHash: "a" },
             relationshipToExistingStoredData: "unchanged",
+            ageOfExistingStoredData: 10,
           },
           {
             cache: name,
@@ -2413,10 +2504,149 @@ describe("diagnostics channels (§6.5)", () => {
             vary,
             validators: { contentHash: "b" },
             relationshipToExistingStoredData: "changed",
+            ageOfExistingStoredData: 10,
           },
         ]);
         // The StoreOrigin concept was cut: the message has no initiator field.
         expect(capture.storeEntry[0]).to.not.have.property("origin");
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("publishes nothing for an entry with no retention time", async () => {
+      const { name, cache } = makeHarness("store-entry-no-retention");
+      const capture = captureChannels(name);
+      try {
+        const results = await cache.store([
+          {
+            id: "site:a",
+            content: "v",
+            validators: { contentHash: "v" },
+            directives: { freshUntilAge: 100, storeFor: 0 },
+          },
+        ]);
+        expect(results).to.deep.equal([{}]);
+        expect(capture.storeEntry).to.deep.equal([]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("ageOfExistingStoredData is the time between the two birth dates, negative when older data overwrites newer", async () => {
+      const { name, cache } = makeHarness("store-entry-age");
+      const capture = captureChannels(name);
+      const storeAt = async (contentHash: string, date: Date, initialAge = 0) =>
+        cache.store([
+          {
+            id: "site:a",
+            content: contentHash,
+            validators: { contentHash },
+            directives: freshFor100,
+            date,
+            initialAge,
+          },
+        ]);
+      const base = Date.now();
+      const at = (seconds: number) => new Date(base + seconds * 1000);
+      try {
+        await storeAt("a", at(-30));
+        // Born at -40: its producer had already held it for 40 seconds.
+        await storeAt("b", at(0), 40);
+        await storeAt("b", at(0));
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            m.ageOfExistingStoredData,
+          ]),
+        ).to.deep.equal([
+          ["is-new", undefined],
+          ["changed", -10],
+          ["unchanged", 40],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("ageOfExistingStoredData is omitted when either entry's birth date is invalid", async () => {
+      const { name, cache } = makeHarness("store-entry-age-invalid");
+      const capture = captureChannels(name);
+      try {
+        // Each NaN makes two comparisons unmeasurable: as the new entry, then
+        // as the stored one.
+        for (const initialAge of [0, NaN, 0, 0]) {
+          await cache.store([
+            {
+              id: "site:a",
+              content: "v",
+              validators: { contentHash: "v" },
+              directives: freshFor100,
+              initialAge,
+            },
+          ]);
+        }
+        expect(
+          capture.storeEntry.map((m) => [
+            m.relationshipToExistingStoredData,
+            "ageOfExistingStoredData" in m,
+          ]),
+        ).to.deep.equal([
+          ["is-new", false],
+          ["unchanged", false],
+          ["unchanged", false],
+          ["unchanged", true],
+        ]);
+      } finally {
+        capture.stop();
+        await cache.close();
+      }
+    });
+
+    it("the types allow an age or birth date only beside a comparison", () => {
+      const compared: StoreEntryResult = {
+        relationshipToExistingStoredData: "changed",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const isNew: StoreEntryResult = {
+        relationshipToExistingStoredData: "is-new",
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- no relationship, so nothing was compared
+      const notCompared: StoreEntryResult = {
+        existingStoredDataBirthDate: new Date(0),
+      };
+      // @ts-expect-error -- "is-new" compared nothing
+      const message: CacheStoreEntryComparison = {
+        relationshipToExistingStoredData: "is-new",
+        ageOfExistingStoredData: 1,
+      };
+      void [compared, isNew, notCompared, message];
+    });
+
+    it("ageOfExistingStoredData is omitted when the store doesn't report a birth date", async () => {
+      const { name, store, cache } = makeHarness("store-entry-age-unreported");
+      const capture = captureChannels(name);
+      mock.method(store, "store", async () => [
+        { relationshipToExistingStoredData: "changed" as const },
+      ]);
+      try {
+        await cache.store([
+          {
+            id: "site:a",
+            content: "v",
+            validators: { contentHash: "v" },
+            directives: freshFor100,
+          },
+        ]);
+        expect(capture.storeEntry).to.have.lengthOf(1);
+        expect(capture.storeEntry[0]).to.not.have.property(
+          "ageOfExistingStoredData",
+        );
       } finally {
         capture.stop();
         await cache.close();
@@ -2850,17 +3080,18 @@ describe("diagnostics channels (§6.5)", () => {
         phase.producerHealthy = false;
         await delay(150); // the revalidated entry (freshUntilAge 0.1) is stale again
         const t3Start = documentedMessages().length;
+        const ifErrorWindowDirectives = {
+          maxStale: {
+            withoutRevalidation: 0,
+            whileRevalidate: 0,
+            ifError: 100,
+          },
+        };
         const ifErrorRes = await getVisits.get({
           id: siteId,
           // Consumer directives put this request outside the SWR window but
           // inside the if-error window.
-          directives: {
-            maxStale: {
-              withoutRevalidation: 0,
-              whileRevalidate: 0,
-              ifError: 100,
-            },
-          },
+          directives: ifErrorWindowDirectives,
         });
         expect(ifErrorRes.content).to.equal("site-visits-v1");
         expect(documentedMessages()[t3Start]).to.deep.equal({
@@ -2877,6 +3108,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: siteId,
+          directives: ifErrorWindowDirectives,
           disposition: "served-stale-after-error",
           collapsed: false,
           vary: {},
@@ -2886,7 +3118,13 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           autoBatched: false,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: siteId }],
+          requests: [
+            {
+              resourceType: "site_day",
+              resourceId: siteId,
+              directives: ifErrorWindowDirectives,
+            },
+          ],
           collapsedRequestCount: 0,
           outcome: "error",
           minDurationMs: 15,
@@ -2894,16 +3132,13 @@ describe("diagnostics channels (§6.5)", () => {
 
         // ---- outage, caller OUTSIDE the if-error window: the error surfaces ----
         const t4Start = documentedMessages().length;
+        const noStaleDirectives = {
+          maxStale: { withoutRevalidation: 0, whileRevalidate: 0, ifError: 0 },
+        };
         const thrown = await expectRejection(() =>
           getVisits.get({
             id: siteId,
-            directives: {
-              maxStale: {
-                withoutRevalidation: 0,
-                whileRevalidate: 0,
-                ifError: 0,
-              },
-            },
+            directives: noStaleDirectives,
           }),
         );
         expect(thrown).to.equal(outageError);
@@ -2920,6 +3155,7 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           resourceType: "site_day",
           resourceId: siteId,
+          directives: noStaleDirectives,
           disposition: "producer-error",
           directivesImpliedBypass: false,
           collapsed: false,
@@ -2928,7 +3164,13 @@ describe("diagnostics channels (§6.5)", () => {
           cache: name,
           autoBatched: false,
           trigger: "miss",
-          requests: [{ resourceType: "site_day", resourceId: siteId }],
+          requests: [
+            {
+              resourceType: "site_day",
+              resourceId: siteId,
+              directives: noStaleDirectives,
+            },
+          ],
           collapsedRequestCount: 0,
           outcome: "error",
           minDurationMs: 15,

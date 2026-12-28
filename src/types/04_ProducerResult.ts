@@ -165,6 +165,11 @@ export type Vary<Params extends AnyParams> = {
  *   to HTTP's `stale-while-revalidate=60, stale-if-error=300` (but limits the
  *   consumer's ability to request stale requests without revalidation).
  *
+ * Each limit is exclusive: a limit of N admits staleness from 0 up to, but not
+ * including, N seconds, so a limit of 0 admits no stale entry. (HTTP's
+ * `max-stale=N` admits staleness of exactly N too. The two differ only at that
+ * instant, and the exclusive form lets 0 mean "none".)
+ *
  * - Combining `{ withoutRevalidation: 0, whileRevalidate: 0, ifError: 0 }` with
  *   `freshUntilAge: 0` creates semantics very similar to HTTP's `no-cache`
  *   producer directive.
@@ -183,7 +188,9 @@ export type ProducerMaxStale = {
  *   cache, but consumer or producer use of the `maxStale` directive can
  *   override this. This is equivalent to the producer `max-age` directive in
  *   HTTP; it's just renamed to reflect the fact that (like in HTTP) it has a
- *   fundamentally different meaning than consumer `maxAge`.
+ *   fundamentally different meaning than consumer `maxAge`. As in HTTP, an
+ *   entry is fresh while its age is below `freshUntilAge` (RFC 9111, section
+ *   4.2), so an entry with `freshUntilAge: 0` is never fresh.
  *
  * - maxStale: The producer's staleness policy. See {@link ProducerMaxStale}. If
  *   the producer omits the `maxStale` directive, it isn't putting any

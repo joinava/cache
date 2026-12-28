@@ -17,6 +17,7 @@ export { default as MemoryStore } from "./stores/MemoryStore/MemoryStore.js";
 export { default as PostgresStore } from "./stores/PostgresStore/PostgresStore.js";
 export type {
   PostgresStoreCompatibleSpec,
+  PostgresStoreExpirySweepOptions,
   PostgresStoreSupportedParams,
 } from "./stores/PostgresStore/PostgresStore.js";
 export {
@@ -66,6 +67,10 @@ export {
 } from "./wrapProducer/wrapHashedInputProducer.js";
 export {
   default as wrapProducer,
+  type MaybeOnlyIfCachedCallOptions,
+  type OnlyIfCachedCallOptions,
+  type OnlyIfCachedOffCallOptions,
+  type WrappedCallOptions,
   type WrappedProducerClient,
   type WrappedReadOptions,
   type WrapProducerOptions,
@@ -88,6 +93,7 @@ export {
   type CacheReadMessage,
   CACHE_STORE_ENTRY_CHANNEL_NAME,
   cacheStoreEntryChannel,
+  type CacheStoreEntryComparison,
   type CacheStoreEntryMessage,
   type TypedChannel,
 } from "./diagnostics.js";
@@ -103,4 +109,4 @@ export {
 } from "./utils/varyHelpers.js";
 export type { VariantKey, VaryKeys } from "./utils/varyHelpers.js";
 
-export type { OnStore } from "./wrapProducer/wrapProducer.js";
+export type { OnlyIfCached, OnStore } from "./wrapProducer/wrapProducer.js";

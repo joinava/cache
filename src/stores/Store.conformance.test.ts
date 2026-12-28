@@ -1,7 +1,6 @@
 import { throwIfAnyError } from "../utils/utils.js";
 import { getMany, getOne } from "../../test/fixtures.js";
 import { sortBy, isEqual } from "es-toolkit";
-import { setTimeout as sleep } from "node:timers/promises";
 import { AnyValidatorsArb } from "../../test/arbitraries/02_Validators.js";
 // The change-detection result types are the source of truth in 07_Store.ts per
 // the shared contract; import them from there directly so this suite compiles
@@ -17,6 +16,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, it } from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
   NormalizedParamsArb,
@@ -972,6 +972,52 @@ function defineCommonStoreBehavior(
   );
 
   commonBehavior(
+    "does not return an entry after its maxStoreForSeconds has passed",
+    [],
+    async (store) => {
+      // 0.125s is exactly representable in binary, so `* 1000` stays an
+      // integer and can't trip SQLite's STRICT INTEGER expires_at column.
+      await store.store([
+        { entry: makeEntry("short", "short"), maxStoreForSeconds: 0.125 },
+        { entry: makeEntry("long", "long"), maxStoreForSeconds: 60 },
+        {
+          entry: makeEntry("forever", "forever"),
+          maxStoreForSeconds: Infinity,
+        },
+      ]);
+      // No read before the wait: a slow store setup can use up the 0.125s.
+      await sleep(500);
+
+      assert.deepEqual(
+        await getOne(store, { id: "short", params: matchingParams }),
+        [],
+      );
+      const many = await getMany(
+        store,
+        ["short", "long", "forever", "short"].map((id) => ({
+          id,
+          params: matchingParams,
+        })),
+      ).then(throwIfAnyError);
+      assert.deepEqual(
+        many.map((entries) => entries.map(({ content }) => content.value)),
+        [[], ["long"], ["forever"], []],
+      );
+
+      // A new store into the expired slot is live again.
+      await store.store([
+        { entry: makeEntry("short", "again"), maxStoreForSeconds: 60 },
+      ]);
+      assert.deepEqual(
+        (await getOne(store, { id: "short", params: matchingParams })).map(
+          ({ content }) => content.value,
+        ),
+        ["again"],
+      );
+    },
+  );
+
+  commonBehavior(
     "treats delete of a missing id as a no-op",
     [],
     async (store) => {
@@ -1123,9 +1169,7 @@ function defineCommonStoreBehavior(
 
   commonBehavior(
     "reports is-new when the slot's stored record has expired, even if it's still physically present",
-    // PostgresStore never expires records -- every record it holds is
-    // returned by `get` -- so this test does not apply to it.
-    ["PostgresStore"],
+    [],
     async (store) => {
       // 0.125s is exactly representable in binary, so `* 1000` stays an
       // integer and can't trip SQLite's STRICT INTEGER expires_at column.
@@ -1152,6 +1196,91 @@ function defineCommonStoreBehavior(
         },
       ]);
       assert.equal(relationshipsOf(second)[0], "is-new");
+    },
+  );
+
+  // -- Birth date of the compared entry --------------------------------------
+
+  commonBehavior(
+    "reports the compared entry's birth date (date minus initialAge) exactly when it compared one",
+    [],
+    async (store) => {
+      const storeOne = async (
+        id: string,
+        etag: string | undefined,
+        opts: { date: Date; initialAge?: number },
+      ) => {
+        const [result] = await store.store([
+          {
+            entry: makeEntry(id, "v", varyOnFormat, {
+              ...opts,
+              validators: etag === undefined ? {} : { etag },
+            }),
+            maxStoreForSeconds: 60,
+          },
+        ]);
+        return result;
+      };
+
+      assert.deepEqual(
+        await storeOne("id", "1", {
+          date: new Date("2024-01-01T00:01:00.000Z"),
+          initialAge: 59.5,
+        }),
+        { relationshipToExistingStoredData: "is-new" },
+      );
+      assert.deepEqual(
+        await storeOne("id", "1", {
+          date: new Date("2024-01-02T00:00:00.000Z"),
+        }),
+        {
+          relationshipToExistingStoredData: "unchanged",
+          existingStoredDataBirthDate: new Date("2024-01-01T00:00:00.500Z"),
+        },
+      );
+      // Now compared with the second write, not the first.
+      assert.deepEqual(
+        await storeOne("id", "2", {
+          date: new Date("2024-01-03T00:00:00.000Z"),
+        }),
+        {
+          relationshipToExistingStoredData: "changed",
+          existingStoredDataBirthDate: new Date("2024-01-02T00:00:00.000Z"),
+        },
+      );
+      assert.deepEqual(
+        await storeOne("id", undefined, {
+          date: new Date("2024-01-04T00:00:00.000Z"),
+        }),
+        {},
+      );
+    },
+  );
+
+  commonBehavior(
+    "omits the compared entry's birth date when its date or initialAge is unusable",
+    [],
+    async (store) => {
+      const unusable = [
+        { initialAge: NaN },
+        { initialAge: Infinity },
+        { date: new Date(NaN) },
+      ];
+      const entries = (opts: (i: number) => object) =>
+        unusable.map((_, i) => ({
+          entry: makeEntry(`id-${i}`, "v", varyOnFormat, {
+            validators: { etag: "1" },
+            ...opts(i),
+          }),
+          maxStoreForSeconds: 60,
+        }));
+      await store.store(entries((i) => unusable[i]!));
+      assert.deepEqual(
+        await store.store(entries(() => ({}))),
+        unusable.map(() => ({
+          relationshipToExistingStoredData: "unchanged",
+        })),
+      );
     },
   );
 
@@ -1624,7 +1753,7 @@ function makeOracle() {
 //  5. `maxStoreForSeconds` is fixed at 60, so no entry ever expires within a
 //     property run and the expired-slot rule (expired records are not live =>
 //     "is-new") is unreachable here. Covered by the dedicated "expired ...
-//     still physically present" test (for the stores where entries expire).
+//     still physically present" test.
 //
 // NOT excluded (exercised inside the property): empty-validators entries (the
 // omit rule), is-new on fresh slots, and per-(id,vary) slot granularity.

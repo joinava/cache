@@ -26,6 +26,54 @@ const cacheOptions = {
   },
 };
 
+it("caps stale reuse by ID for direct and batch reads without granting it", async () => {
+  const store = new MemoryStore<CacheSpec<string, JSON>>();
+  const cache = new Cache({
+    store,
+    ...cacheOptions,
+    staleCeiling: (id) => (id === "capped" ? 30 : undefined),
+  });
+  try {
+    await cache.store(
+      ["capped", "uncapped"].map((id) => ({
+        id,
+        content: id,
+        initialAge: 60,
+        directives: { freshUntilAge: 10 },
+      })),
+    );
+
+    const request = (id: string) => ({
+      id,
+      params: {},
+      directives: {
+        maxStale: {
+          withoutRevalidation: 120,
+          whileRevalidate: 120,
+          ifError: 120,
+        },
+      },
+    });
+    const [capped, uncapped, omitted] = await cache
+      .getMany([
+        request("capped"),
+        request("uncapped"),
+        { id: "capped", params: {}, directives: {} },
+      ])
+      .then(throwIfAnyError);
+    expect(capped.usable).to.equal(undefined);
+    expect(capped.usableWhileRevalidate).to.equal(undefined);
+    expect(capped.usableIfError).to.equal(undefined);
+    expect(uncapped.usable?.content).to.equal("uncapped");
+    expect(omitted.usable).to.equal(undefined);
+    expect(omitted.usableIfError).to.equal(undefined);
+    expect(await cache.get(request("capped"))).to.deep.equal(capped);
+    expect(await cache.get(request("uncapped"))).to.deep.equal(uncapped);
+  } finally {
+    await cache.close();
+  }
+});
+
 /* eslint-disable @typescript-eslint/no-explicit-any */
 describe("Cache", { concurrency: true }, () => {
   let memoryStore: MemoryStore<CacheSpec<string, JSON>, any, any>,
@@ -415,6 +463,176 @@ describe("Cache", { concurrency: true }, () => {
               });
               expect(result.usableIfError).to.eq(undefined);
               expect(result.validatable).to.deep.eq([]);
+            },
+          );
+        });
+
+        describe("entries with no retention time", () => {
+          testWithCache(
+            "an entry with storeFor: 0 does not replace a stored entry, and its result slot is empty",
+            async ({ cache }) => {
+              const id = randomURI();
+              const kept = contentGenerator(["kept"]);
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: kept,
+                  directives: { freshUntilAge: 100 },
+                },
+              ]);
+
+              const results = await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: contentGenerator(["not stored"]),
+                  directives: { freshUntilAge: 100, storeFor: 0 },
+                },
+              ]);
+              expect(results).to.deep.eq([{}]);
+
+              const res = await cache.get({ id, params: {}, directives: {} });
+              expect(res.usable?.content).to.deep.eq(kept);
+            },
+          );
+
+          testWithCache(
+            "an entry past the producer's maxStale.ifError, with no validators, does not replace a stored entry",
+            async ({ cache }) => {
+              const id = randomURI();
+              const kept = contentGenerator(["kept"]);
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: kept,
+                  directives: { freshUntilAge: 100 },
+                },
+              ]);
+
+              // Zero freshness and a producer maxStale of zero: no consumer
+              // maxStale can reach past the producer's, so the entry is never
+              // usable, and it has nothing to revalidate with.
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: contentGenerator(["not stored"]),
+                  directives: {
+                    freshUntilAge: 0,
+                    maxStale: {
+                      withoutRevalidation: 0,
+                      whileRevalidate: 0,
+                      ifError: 0,
+                    },
+                  },
+                },
+              ]);
+
+              const res = await cache.get({ id, params: {}, directives: {} });
+              expect(res.usable?.content).to.deep.eq(kept);
+            },
+          );
+
+          testWithCache(
+            "a stale entry with no producer maxStale and no validators is still stored for maxStale requests",
+            async ({ cache }) => {
+              const id = randomURI();
+              const stale = contentGenerator(["stale"]);
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: stale,
+                  directives: { freshUntilAge: 0 },
+                },
+              ]);
+
+              const res = await cache.get({
+                id,
+                params: {},
+                directives: {
+                  maxStale: {
+                    withoutRevalidation: Infinity,
+                    whileRevalidate: Infinity,
+                    ifError: Infinity,
+                  },
+                },
+              });
+              expect(res.usable?.content).to.deep.eq(stale);
+            },
+          );
+
+          testWithCache(
+            "an entry past the producer's maxStale.ifError, with validators, is still stored for revalidation",
+            async ({ cache }) => {
+              const id = randomURI();
+              const replacement = contentGenerator(["replacement"]);
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: contentGenerator(["old"]),
+                  directives: { freshUntilAge: 100 },
+                },
+              ]);
+              await cache.store([
+                {
+                  id,
+                  vary: emptyVary,
+                  content: replacement,
+                  validators: { etag: "v2" },
+                  directives: {
+                    freshUntilAge: 0,
+                    maxStale: {
+                      withoutRevalidation: 0,
+                      whileRevalidate: 0,
+                      ifError: 0,
+                    },
+                  },
+                },
+              ]);
+
+              const res = await cache.get({ id, params: {}, directives: {} });
+              expect(res.usable).to.eq(undefined);
+              expect(res.validatable.map((it) => it.content)).to.deep.eq([
+                replacement,
+              ]);
+            },
+          );
+
+          testWithCache(
+            "a mixed batch stores only the retained entries and keeps result slots in input order",
+            async ({ cache }) => {
+              const [skipped, retained] = [randomURI(), randomURI()];
+              const results = await cache.store([
+                {
+                  id: skipped,
+                  vary: emptyVary,
+                  content: contentGenerator(),
+                  directives: { freshUntilAge: 100, storeFor: 0 },
+                },
+                {
+                  id: retained,
+                  vary: emptyVary,
+                  content: contentGenerator(),
+                  validators: { etag: "e" },
+                  directives: { freshUntilAge: 100 },
+                },
+              ]);
+              expect(results).to.have.lengthOf(2);
+              expect(results[0]).to.deep.eq({});
+              expect(results[1]).to.deep.eq({
+                relationshipToExistingStoredData: "is-new",
+              });
+
+              const [skippedRes, retainedRes] = await Promise.all([
+                cache.get({ id: skipped, params: {}, directives: {} }),
+                cache.get({ id: retained, params: {}, directives: {} }),
+              ]);
+              expect(skippedRes).to.deep.eq(noCachedResponsesResult);
+              expect(retainedRes.usable).to.not.eq(undefined);
             },
           );
         });

@@ -67,32 +67,57 @@ type BuiltBranchResult<
   Validators extends AnyValidators,
   Params extends AnyParams,
   IdKeyedSpec extends CacheSpec,
-> = Omit<
-  RequestPairedProducerResult<
-    CacheSpec<string, V[Name]["output"]>,
-    Validators,
-    Params
-  >,
-  "id" | "supplementalResources"
-> & {
-  supplementalResources?: (
-    | {
-        [S in keyof V & string]: Omit<
-          ProducerResultResource<
-            CacheSpec<string, V[S]["output"]>,
-            Validators,
-            Params
-          >,
-          "id"
-        > & { input: V[S]["input"]; id?: never };
-      }[keyof V & string]
-    | (IdKeyedSpec extends unknown
-        ? ProducerResultResource<IdKeyedSpec, Validators, Params> & {
-            input?: never;
-          }
-        : never)
-  )[];
-};
+  ErrorType extends Error = Error,
+> =
+  | (Omit<
+      RequestPairedProducerResult<
+        CacheSpec<string, V[Name]["output"]>,
+        Validators,
+        Params
+      >,
+      "id" | "supplementalResources"
+    > & {
+      supplementalResources?: BuiltBranchSupplemental<
+        V,
+        Validators,
+        Params,
+        IdKeyedSpec
+      >[];
+    })
+  // The hashed-input form of a `FailedPrimaryProducerResult`.
+  | {
+      error: ErrorType;
+      content?: undefined;
+      supplementalResources: BuiltBranchSupplemental<
+        V,
+        Validators,
+        Params,
+        IdKeyedSpec
+      >[];
+    };
+
+/** One supplemental resource of a {@link BuiltBranchResult}. */
+type BuiltBranchSupplemental<
+  V extends AnyHashedInputVariants,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  IdKeyedSpec extends CacheSpec,
+> =
+  | {
+      [S in keyof V & string]: Omit<
+        ProducerResultResource<
+          CacheSpec<string, V[S]["output"]>,
+          Validators,
+          Params
+        >,
+        "id"
+      > & { input: V[S]["input"]; id?: never };
+    }[keyof V & string]
+  | (IdKeyedSpec extends unknown
+      ? ProducerResultResource<IdKeyedSpec, Validators, Params> & {
+          input?: never;
+        }
+      : never);
 
 /**
  * The type-level record a {@link HashedInputProducer} carries so that
@@ -412,7 +437,14 @@ export type BulkHashedInputProducerBuilder<
         inputs: readonly ReadonlyDeep<Input>[],
       ) => Promise<
         readonly (
-          | BuiltBranchResult<V, Name, Validators, Params, IdKeyedSpec>
+          | BuiltBranchResult<
+              V,
+              Name,
+              Validators,
+              Params,
+              IdKeyedSpec,
+              ErrorType
+            >
           | ErrorType
         )[]
       >;
@@ -477,8 +509,8 @@ export function bulkHashedInputProducerByInputType<
 
 /**
  * What a hashed-input producer returns: like a plain
- * {@link RequestPairedProducerResult}, but the primary carries no `id` (it's
- * stamped on from the derived hash), and each `supplementalResources` entry
+ * {@link RequestPairedProducerResult} (or a `FailedPrimaryProducerResult`),
+ * but the primary carries no `id` (it's stamped on from the derived hash), and each `supplementalResources` entry
  * is either **input-keyed** (`{ input, … }` — hashed and mint-checked via
  * the `matchesInput`-routed covered branch) or **id-keyed** (`{ id, … }` —
  * a plain {@link ProducerResultResource} for any registry type, classified
@@ -502,27 +534,61 @@ export type HashedInputProducerResult<
    * own id at store time, like plain producers').
    */
   RegistrySpec extends CacheSpec = Spec,
-> = Omit<
-  RequestPairedProducerResult<Spec, Validators, Params>,
-  "id" | "supplementalResources"
-> & {
-  supplementalResources?: (
-    | (CoveredSpec extends unknown
-        ? Omit<
-            ProducerResultResource<CoveredSpec, Validators, Params>,
-            "id"
-          > & {
-            input: Input;
-            id?: never;
-          }
-        : never)
-    | (RegistrySpec extends unknown
-        ? ProducerResultResource<RegistrySpec, Validators, Params> & {
-            input?: never;
-          }
-        : never)
-  )[];
-};
+  /**
+   * The type of a failed primary's `error`. The bulk wrapper passes its
+   * `ErrorType`, so a failed primary's slot has the same type as an Error
+   * slot.
+   */
+  ErrorType extends Error = Error,
+> =
+  | (Omit<
+      RequestPairedProducerResult<Spec, Validators, Params>,
+      "id" | "supplementalResources"
+    > & {
+      supplementalResources?: HashedInputSupplementalResource<
+        Input,
+        CoveredSpec,
+        RegistrySpec,
+        Validators,
+        Params
+      >[];
+    })
+  // The hashed-input form of a `FailedPrimaryProducerResult`.
+  | {
+      error: ErrorType;
+      content?: undefined;
+      supplementalResources: HashedInputSupplementalResource<
+        Input,
+        CoveredSpec,
+        RegistrySpec,
+        Validators,
+        Params
+      >[];
+    };
+
+/**
+ * One supplemental resource of a {@link HashedInputProducerResult}: either
+ * input-keyed (hashed into its id) or id-keyed (a plain
+ * {@link ProducerResultResource}).
+ */
+type HashedInputSupplementalResource<
+  Input,
+  CoveredSpec extends CacheSpec,
+  RegistrySpec extends CacheSpec,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+> =
+  | (CoveredSpec extends unknown
+      ? Omit<ProducerResultResource<CoveredSpec, Validators, Params>, "id"> & {
+          input: Input;
+          id?: never;
+        }
+      : never)
+  | (RegistrySpec extends unknown
+      ? ProducerResultResource<RegistrySpec, Validators, Params> & {
+          input?: never;
+        }
+      : never);
 
 /**
  * The internal, type-erased branch shape all wrapper plumbing dispatches

@@ -113,4 +113,10 @@ export type CacheOptions<
    * wait counts as queue time in the `read-store` message.
    */
   maxConcurrentStoreReads?: number;
+  /**
+   * Caps all three stale windows, in seconds, for the requested resource ID.
+   * Return undefined to leave that resource uncapped. This option does not
+   * grant stale reuse or change freshness, validators, or store retention.
+   */
+  staleCeiling?: (id: string) => number | undefined;
 };

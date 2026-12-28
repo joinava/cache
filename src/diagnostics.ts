@@ -1,8 +1,10 @@
 import type { Channel } from "node:diagnostics_channel";
+import type { ReadonlyDeep } from "type-fest";
 import * as diagnosticsChannel from "node:diagnostics_channel";
 import type { PickEach } from "type-party";
 import type { AnyParams } from "./types/01_Params.js";
 import type { AnyValidators } from "./types/02_Validators.js";
+import type { ConsumerDirectives } from "./types/03_ConsumerRequest.js";
 import type { Vary } from "./types/04_ProducerResult.js";
 import type { StoreEntryRelationship } from "./types/07_Store.js";
 import type { CacheSpec } from "./types/index.js";
@@ -234,8 +236,10 @@ type CompletedReadOutcome = Exclude<
  * producer function (per request element, for the bulk wrappers), at
  * settlement, reporting how the logical request was answered.
  *
- * Sole exception: a cache-read failure under `onCacheReadFailure: "throw"`
- * rethrows before any disposition exists and emits nothing.
+ * A cache-read failure that the wrapper reports to the caller (under
+ * `onCacheReadFailure: "throw"`, or on an `onlyIfCached` call) publishes
+ * `cache-read-error`. A call that rejects for a contract violation publishes
+ * nothing.
  */
 export const CACHE_FETCH_CHANNEL_NAME = "@zingage/cache:fetch";
 
@@ -250,10 +254,10 @@ export const CACHE_FETCH_CHANNEL_NAME = "@zingage/cache:fetch";
  * any disposition added here.
  *
  * Note that publishers OMIT `directivesImpliedBypass` on the cache-read branch
- * rather than publishing it as `false`; it is typed `?: false` so subscribers
- * can still read the property uniformly across the union. `vary` is the
- * mirror image: present on the cache-read branch, omitted on the other, and
- * typed `?: undefined` there so it too reads uniformly.
+ * rather than publishing it as `false`; it is typed `?: false` there so
+ * subscribers can still read the property uniformly across the union. `vary`
+ * and `age` are the mirror image: present on the cache-read branch, omitted on
+ * the others, and typed `?: undefined` there so they too read uniformly.
  */
 export type CacheFetchDisposition =
   | {
@@ -289,6 +293,13 @@ export type CacheFetchDisposition =
        * read and nothing else.
        */
       vary: Vary<AnyParams>;
+      /**
+       * How old the SERVED entry was when it was served, in seconds since its
+       * birth date (see `entryUtils.age`). This is the entry's age, not its
+       * staleness: it does not depend on `freshUntilAge` or `maxAge`. It can be
+       * slightly NEGATIVE when the producer's clock runs ahead of this one.
+       */
+      age: number;
     }
   | {
       disposition:
@@ -321,6 +332,31 @@ export type CacheFetchDisposition =
        * variant (see this file's overview).
        */
       vary?: undefined;
+      /** No stored entry was served, so no age. Absent, never 0. */
+      age?: undefined;
+    }
+  | {
+      /**
+       * The caller passed `onlyIfCached`, and nothing it could use was stored
+       * or awaiting its store write, so the wrapper returned `undefined`
+       * without contacting the producer. "Nothing it could use" includes an
+       * entry usable only while revalidating, when the caller chose
+       * `onUsableWhileRevalidate: "treat-as-miss"`, and any entry at all when
+       * the directives requested a bypass: so this disposition does not mean
+       * the store held nothing for the id.
+       */
+      disposition: "missed-on-only-if-cached";
+      /**
+       * True iff the consumer's directives requested a bypass (`maxAge: 0`),
+       * which only the producer could satisfy: such a request misses without
+       * a cache read. Lets dashboards separate "nothing usable was cached"
+       * from "the directives ruled the cache out".
+       */
+      directivesImpliedBypass: boolean;
+      /** No entry was served, so no variant. Absent, never `{}`. */
+      vary?: undefined;
+      /** No stored entry was served, so no age. Absent, never 0. */
+      age?: undefined;
     };
 
 /**
@@ -330,6 +366,11 @@ export type CacheFetchMessage = Attribution & {
   /** Logical public-call duration, including all slots in a known set. */
   durationMs: number;
   resourceId: string;
+  /**
+   * The directives this caller sent, or `{}` when it sent none. An absent
+   * `maxAge` means the caller set no age limit.
+   */
+  directives: ReadonlyDeep<ConsumerDirectives>;
   /**
    * True if this request's own SETTLEMENT rode an already-in-flight producer
    * call -- it was answered (or errored/aborted) via an invocation that
@@ -417,8 +458,17 @@ export type CacheProduceMessage = {
    * them. Length 1 except for bulk producers, whose batches MAY span resource
    * types -- so read each element's own `resourceType`; do not treat
    * `requests[0].resourceType` as the invocation's type.
+   *
+   * `directives` are the ones the producer received for that element, or `{}`
+   * when the initiator sent none. Riders sent the same directives, because the
+   * collapse key includes them; each rider also reports its own on `fetch`.
+   * Elements of one bulk batch can have different directives.
    */
-  requests: readonly { resourceType: string; resourceId: string }[];
+  requests: readonly {
+    resourceType: string;
+    resourceId: string;
+    directives: ReadonlyDeep<ConsumerDirectives>;
+  }[];
   /**
    * The requests that rode this invocation's tasks instead of starting their
    * own producer work, summed over the invocation's requests (≥ 0). Each one
@@ -466,20 +516,65 @@ export function publishCacheProduce(message: CacheProduceMessage): void {
 }
 
 /**
- * Name of the diagnostics channel that fires once per entry passed to
- * `Cache.store()`, reporting how the entry's value relates to what was
- * already stored for the same `(id, vary)` variant (see
+ * Name of the diagnostics channel that fires once per entry that
+ * `Cache.store()` passes to its backing store, reporting how the entry's value
+ * relates to what was already stored for the same `(id, vary)` variant (see
  * {@link StoreEntryRelationship}) -- or `undefined` when the store didn't
- * report a relationship for the entry.
+ * report a relationship for the entry. An entry with no retention time (for
+ * example, `storeFor: 0`; see `Cache.store`) is not passed to the store, so it
+ * fires nothing.
  *
  * Attribution comes from classifying the entry's own id -- which is what
  * makes supplemental writes and direct `Cache.store()` calls correctly
  * attributed with no name threading.
  *
  * Subscribers can use these events to, e.g., observe how often cached data is
- * actually changing at the origin.
+ * actually changing at the origin, and at what age (see
+ * {@link CacheStoreEntryComparison}).
  */
 export const CACHE_STORE_ENTRY_CHANNEL_NAME = "@zingage/cache:store-entry";
+
+/**
+ * How a stored entry compared with what its variant previously held. A union,
+ * so that only a message that reports a comparison can carry the age of the
+ * data it compared with.
+ */
+export type CacheStoreEntryComparison =
+  | {
+      /**
+       * `"is-new"`, or `undefined` when the store didn't report a relationship
+       * for this entry (it didn't perform the check, the entry had empty
+       * validators so there was nothing to compare on, or the entry was an
+       * in-call duplicate that lost to a newer entry for the same variant and
+       * so was never persisted). See {@link StoreEntryRelationship}.
+       */
+      relationshipToExistingStoredData: "is-new" | undefined;
+      /** Nothing was compared, so no age. Absent, never 0. */
+      ageOfExistingStoredData?: undefined;
+    }
+  | {
+      /** See {@link StoreEntryRelationship}. */
+      relationshipToExistingStoredData: Exclude<
+        StoreEntryRelationship,
+        "is-new"
+      >;
+      /**
+       * How old the compared stored data was, in seconds, when the new data was
+       * generated: the time between the two birth dates. With
+       * `relationshipToExistingStoredData`, it answers how often data changes
+       * within a given age, i.e. how often a `maxAge` of that age would have
+       * served outdated content.
+       *
+       * Measured to the new entry's birth date rather than to the time of the
+       * write, so that a slow store or a producer that is itself a cache doesn't
+       * inflate it. NEGATIVE when the write put older data over newer data.
+       *
+       * OMITTED when it isn't known: the store didn't report the birth date (see
+       * `StoreEntryResult.existingStoredDataBirthDate`), or a producer gave a
+       * non-finite `initialAge` or an invalid `date`.
+       */
+      ageOfExistingStoredData?: number;
+    };
 
 /**
  * The message type published to the store-entry diagnostics channel.
@@ -496,16 +591,7 @@ export type CacheStoreEntryMessage = Attribution & {
   vary: Vary<AnyParams>;
   /** The stored entry's validators, on which the comparison was keyed */
   validators: Partial<AnyValidators>;
-  /**
-   * How the entry's value relates to what the variant previously held (see
-   * {@link StoreEntryRelationship}), or `undefined` when the store
-   * didn't report a relationship for this entry (it didn't perform the
-   * check, the entry had empty validators so there was nothing to compare
-   * on, or the entry was an in-call duplicate that lost to a newer entry for
-   * the same variant and so was never persisted).
-   */
-  relationshipToExistingStoredData: StoreEntryRelationship | undefined;
-};
+} & CacheStoreEntryComparison;
 
 /**
  * The diagnostics channel for store-entry events. Subscribe with

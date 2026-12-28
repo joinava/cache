@@ -17,7 +17,7 @@ import type {
   NormalizedVary,
 } from "../../types/index.js";
 import type { StoreEntryResult } from "../../types/07_Store.js";
-import { validatorsEqual } from "../../utils/normalizedProducerResultResourceHelpers.js";
+import { compareWithStored } from "../../utils/normalizedProducerResultResourceHelpers.js";
 import {
   variantMatchesRequest,
   type VariantKey,
@@ -408,7 +408,7 @@ function getManyMatchingEntryJson(
 /**
  * Classifies an incoming entry against the row currently stored for its slot
  * (read from within the write transaction, i.e. before this call's upserts).
- * The field is omitted when the incoming entry has empty validators.
+ * Returns `{}` when the incoming entry has empty validators.
  */
 function relationshipForStoredEntry(
   context: SqliteStoreWorkerContext,
@@ -424,15 +424,7 @@ function relationshipForStoredEntry(
     return { relationshipToExistingStoredData: "is-new" };
   }
 
-  const existingValidators = jsonParse(existing.entry).validators;
-  return {
-    relationshipToExistingStoredData: validatorsEqual(
-      existingValidators,
-      newValidators,
-    )
-      ? "unchanged"
-      : "changed",
-  };
+  return compareWithStored(newValidators, jsonParse(existing.entry));
 }
 
 function isDatabaseLockedError(error: unknown): boolean {

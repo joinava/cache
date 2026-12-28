@@ -9,6 +9,8 @@ import {
   MemoryStore,
   throwIfAnyError,
   resourceType,
+  type FailedPrimaryProducerResult,
+  type OnlyIfCached,
   type SpecOf,
   type Store,
 } from "@zingage/cache";
@@ -194,3 +196,31 @@ const bulkDescriptor = bulkHashedInputProducerByInputType<Variants>()
 // @ts-expect-error A bulk descriptor cannot declare single capability.
 wrapHashedInputProducer({ cache, produce: bulkDescriptor });
 void [hashedFirst, hashedSecond];
+
+// `onlyIfCached` adds `undefined` to the result, and only then.
+const users = wrapProducer({
+  cache,
+  produce: producerByIdType(registry, {
+    user: async (
+      req,
+    ): Promise<
+      | { content: { name: string }; directives: { freshUntilAge: number } }
+      | FailedPrimaryProducerResult<SpecOf<typeof registry>, {}, {}>
+    > =>
+      req.id === "user:failed"
+        ? { error: new Error("failed"), supplementalResources: [] }
+        : { content: { name: "a" }, directives: { freshUntilAge: 1 } },
+  }),
+});
+const onlyIfCached: OnlyIfCached = { onUsableWhileRevalidate: "treat-as-miss" };
+const plainUser = await users.get({ id: "user:a" });
+const cachedUser = await users.get({ id: "user:a" }, { onlyIfCached });
+const [cachedSlot] = await users.getMany([{ id: "user:a" }] as const, {
+  onlyIfCached,
+});
+const onlyIfCachedTypes: [
+  IsEqual<undefined extends typeof plainUser ? true : false, false>,
+  IsEqual<typeof cachedUser, typeof plainUser | undefined>,
+  IsEqual<typeof cachedSlot, typeof plainUser | Error | undefined>,
+] = [true, true, true];
+void onlyIfCachedTypes;

@@ -34,6 +34,7 @@ export {
   type BulkResourceTypeProducer,
   type CoveringBulkProducer,
   type CoveringProducer,
+  type FailedPrimaryProducerResult,
   type RequestPairedProducerResult,
   type ResourceTypeProducer,
 } from "./05_Producer.js";

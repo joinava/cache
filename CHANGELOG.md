@@ -25,6 +25,12 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 - `Cache.getMany` returns positional results containing successes or
   `Error` values. Handle each slot or use `throwIfAnyError` to reject partial
   failure.
+- `onlyIfCached` (added in 3.9.0) is now an option of the clients' `get` and
+  `getMany`. A cache read failure under `getMany` fills only the slots of the
+  failed requests with the Error. Before, the bulk wrapper rejected the whole
+  call. These requests publish a `cache-read-error` fetch message.
+- `PostgresStore` has `close()`. It waits for the expiry sweep and the index
+  build, and leaves the pool open.
 - Replace `batchReads` with `readBatching`, which configures automatic
   accumulation for `Cache.get`.
 - `wrapProducer` and `wrapHashedInputProducer` return clients with `get`,
@@ -120,13 +126,50 @@ Dates below are npm publication dates (UTC). Version 4.0.0 is unreleased.
 - Diagnostics distinguish logical duration, queue wait, and physical work;
   producer messages include `failedRequestCount` and Store-read messages
   identify automatic batching.
+- **Potential issue: a call can take other callers' waiting work.** A Store or
+  producer call that has room also takes work that waits in the same queue,
+  even if the schedule of that work has not run. So queued work can leave
+  earlier than `batchScheduleFn` suggests, a call with `autoBatch: false` can
+  share its invocation (and a whole-call failure) with unrelated callers, and
+  its diagnostics can report `autoBatched: true`. No option turns this off.
+  See [the README](README.md#potential-issue-a-call-can-take-other-callers-waiting-work).
 - Client and Cache shutdown drain accepted reads, production, background
   refreshes, and persistence before cleanup.
 
 See the [v3 migration guide](README.md#migrating-from-v3),
 [Store implementation guide](docs/implementing-a-store.md), and
 [v4 design](docs/plans/2026-11-06-cache-v4-api.md) for details.
-Storage formats and database schemas are unchanged.
+Storage formats and database schemas are unchanged from 3.9.0. An upgrade from
+3.5.0 or earlier adds the `expires_at` column and its index (see 3.6.0).
+
+## 3.9.0 — 2026-12-22
+
+- Add the `onlyIfCached` call option, which answers a call only from the cache
+  and returns `undefined` for a miss.
+- Report the consumer directives on `fetch` and `produce` messages, the served
+  entry's `age` on cache-served `fetch` messages, and
+  `ageOfExistingStoredData` on `store-entry` messages.
+
+## 3.8.0 — 2026-12-10
+
+- Add the `staleCeiling` Cache option, which caps stale reuse per resource.
+
+## 3.7.0 — 2026-12-09
+
+- **Behavior change:** an entry is stale once its age reaches `freshUntilAge`,
+  and the `maxStale` windows exclude their end.
+
+## 3.6.0 — 2026-12-09
+
+- `PostgresStore` honors `storeFor`: it records each row's expiry time, never
+  returns expired rows, and deletes them with a throttled sweep. Initialization
+  adds an `expires_at` column and a partial index to an existing table.
+
+## 3.5.0 — 2026-12-09
+
+- Do not pass entries that can never be served to the Store.
+- Let a producer fail the requested resource and still store its supplemental
+  resources, with `FailedPrimaryProducerResult`.
 
 ## 3.4.0 — 2026-11-07
 

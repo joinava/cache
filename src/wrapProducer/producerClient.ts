@@ -49,7 +49,10 @@ import type {
   PartialReadonlyConsumerRequest,
   ProducerResultResource,
 } from "../types/index.js";
-import type { CacheLookupResult } from "../utils/cacheHelpers.js";
+import {
+  servedEntryAttribution,
+  type CacheLookupResult,
+} from "../utils/cacheHelpers.js";
 import {
   PendingPromisesTracker,
   type BatchOptions,
@@ -61,6 +64,7 @@ import {
 } from "./producerScheduler.js";
 import {
   completeRequest,
+  isFailedPrimaryProducerResult,
   type ReachesProducerAsIs,
   primaryNormalizedResultResourceFromRequestPairedProducerResult,
   requestPairedProducerResultToResources,
@@ -75,7 +79,7 @@ import {
   raceWithSignal,
 } from "../utils/utils.js";
 import type { SpecForId } from "../types/00_CacheSpec.js";
-import type { LooseRequestFor, LooseResultFor } from "../types/05_Producer.js";
+import type { LooseAnswerFor, LooseRequestFor } from "../types/05_Producer.js";
 import { coveredTypes } from "../types/index.js";
 import {
   msSince,
@@ -267,9 +271,107 @@ export type WrappedReadOptions = {
 };
 
 /**
+ * The value of a client's `onlyIfCached` call option: the request may be
+ * answered only from the cache, including entries whose store write is still
+ * in flight, and never by waiting on the producer. When nothing usable is
+ * cached, the result is `undefined` (per slot, for `getMany`) and the producer
+ * is not called.
+ *
+ * `onUsableWhileRevalidate` is required because the right answer depends on why
+ * the caller wants a cache-only read. When the best cached entry is usable only
+ * while it is revalidated in the background:
+ *
+ * - `"serve-and-revalidate"` serves it and starts the background revalidation,
+ *   exactly as a normal call would. The caller never waits on the origin, but
+ *   the origin is contacted. Choose it when the goal is latency.
+ * - `"treat-as-miss"` returns `undefined` and leaves the origin alone. Choose
+ *   it when the goal is not to use origin capacity at all.
+ *
+ * (Serving the entry without revalidating it is not offered: the producer
+ * permitted serving it stale only on the condition that it be revalidated.)
+ *
+ * The option names the one case where the two goals disagree. In every other
+ * case `onlyIfCached` behaves the same either way:
+ *
+ * - A usable entry is served.
+ * - An entry usable only if the producer errors is NOT served: with no
+ *   producer call, there is no error to fall back from.
+ * - Producer work already pending for an identical request is not waited on,
+ *   so the slot settles as soon as its cache read does.
+ *
+ * Bypass directives (`maxAge: 0`) can only be satisfied by the producer, so
+ * under `onlyIfCached` they always miss, without a cache read. They are not
+ * rejected: a computed `maxAge` (e.g. `Math.max(0, ...)`) can reach 0 without
+ * the caller asking for a bypass. The miss's fetch message reports
+ * `directivesImpliedBypass: true`.
+ *
+ * A cache read failure is reported, whatever `onCacheReadFailure` says: `get`
+ * rejects, and `getMany` returns an Error in that slot. Falling back to the
+ * producer would contact the origin, and returning `undefined` would report
+ * the outage as a miss.
+ */
+export type OnlyIfCached = {
+  onUsableWhileRevalidate: "serve-and-revalidate" | "treat-as-miss";
+};
+
+/**
+ * Every per-call option, including `onlyIfCached`. The clients' overloads use
+ * the narrower forms below, in this order:
+ *
+ * 1. {@link OnlyIfCachedCallOptions}: the result may be `undefined`.
+ * 2. {@link OnlyIfCachedOffCallOptions}: `onlyIfCached` typed exactly `false`
+ *    (a literal, or a `false`-typed value); the result is always an entry.
+ *    Before overload 3, which `false` would otherwise match.
+ * 3. {@link MaybeOnlyIfCachedCallOptions}: a value typed as the whole union
+ *    (e.g. `onlyIfCached: cond && { ... }`); the result may be `undefined`.
+ * 4. {@link WrappedReadOptions}: no `onlyIfCached`; the result is always an
+ *    entry. Last, so `ReturnType`/`Parameters` of a client method keep
+ *    describing a plain call. Overloads 2 and 3 require the key so that a
+ *    call without it reaches this overload.
+ */
+export type WrappedCallOptions = WrappedReadOptions & {
+  onlyIfCached?: false | OnlyIfCached;
+};
+export type OnlyIfCachedCallOptions = WrappedReadOptions & {
+  onlyIfCached: OnlyIfCached;
+};
+export type OnlyIfCachedOffCallOptions = WrappedReadOptions & {
+  onlyIfCached: false;
+};
+export type MaybeOnlyIfCachedCallOptions = WrappedReadOptions & {
+  onlyIfCached: false | OnlyIfCached;
+};
+
+/**
+ * `getMany`'s results: one per request, positionally. `Miss` is `undefined` for
+ * the overloads whose caller may have passed `onlyIfCached`, else `never`.
+ */
+type SlotResults<
+  RT extends ResourceTypes,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  Requests extends readonly { readonly id: string }[],
+  Miss extends undefined,
+> = {
+  -readonly [K in keyof Requests]:
+    | EntryForId<
+        SpecOf<RT>,
+        Validators,
+        Params,
+        Extract<Requests[K]["id"], SpecOf<RT>["id"]>
+      >
+    | Error
+    | Miss;
+};
+
+/**
  * What `wrapProducer` returns. Named because the facade, both variant
  * wrappers, and the closing cast in {@link createProducerClient} all spell it,
  * and the cast is the only thing that would notice them disagreeing.
+ *
+ * Both methods are overloaded on `onlyIfCached` (see
+ * {@link WrappedCallOptions}): a result is `undefined` exactly when that
+ * option was passed and nothing usable was cached.
  */
 export type WrappedProducerClient<
   RT extends ResourceTypes,
@@ -279,30 +381,64 @@ export type WrappedProducerClient<
 > = {
   // Generic over the request's id, so the result's content type narrows to
   // the covered spec variants compatible with that id.
-  get: <Id extends IdOfResourceType<RT[Covered]>>(
-    request: PartialReadonlyConsumerRequest<Params, Id>,
-    options?: WrappedReadOptions,
-  ) => Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+  get: {
+    <Id extends IdOfResourceType<RT[Covered]>>(
+      request: PartialReadonlyConsumerRequest<Params, Id>,
+      options: OnlyIfCachedCallOptions,
+    ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id> | undefined>;
+    <Id extends IdOfResourceType<RT[Covered]>>(
+      request: PartialReadonlyConsumerRequest<Params, Id>,
+      options: OnlyIfCachedOffCallOptions,
+    ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+    <Id extends IdOfResourceType<RT[Covered]>>(
+      request: PartialReadonlyConsumerRequest<Params, Id>,
+      options: MaybeOnlyIfCachedCallOptions,
+    ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id> | undefined>;
+    <Id extends IdOfResourceType<RT[Covered]>>(
+      request: PartialReadonlyConsumerRequest<Params, Id>,
+      options?: WrappedReadOptions,
+    ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
+  };
   // Generic over the requests' ids, so each output slot's content type narrows
   // to the covered spec variants compatible with its request's id.
-  getMany: <
-    const Requests extends readonly PartialReadonlyConsumerRequest<
-      Params,
-      IdOfResourceType<RT[Covered]>
-    >[],
-  >(
-    requests: Requests,
-    options?: WrappedReadOptions,
-  ) => Promise<{
-    -readonly [K in keyof Requests]:
-      | EntryForId<
-          SpecOf<RT>,
-          Validators,
-          Params,
-          Extract<Requests[K]["id"], SpecOf<RT>["id"]>
-        >
-      | Error;
-  }>;
+  getMany: {
+    <
+      const Requests extends readonly PartialReadonlyConsumerRequest<
+        Params,
+        IdOfResourceType<RT[Covered]>
+      >[],
+    >(
+      requests: Requests,
+      options: OnlyIfCachedCallOptions,
+    ): Promise<SlotResults<RT, Validators, Params, Requests, undefined>>;
+    <
+      const Requests extends readonly PartialReadonlyConsumerRequest<
+        Params,
+        IdOfResourceType<RT[Covered]>
+      >[],
+    >(
+      requests: Requests,
+      options: OnlyIfCachedOffCallOptions,
+    ): Promise<SlotResults<RT, Validators, Params, Requests, never>>;
+    <
+      const Requests extends readonly PartialReadonlyConsumerRequest<
+        Params,
+        IdOfResourceType<RT[Covered]>
+      >[],
+    >(
+      requests: Requests,
+      options: MaybeOnlyIfCachedCallOptions,
+    ): Promise<SlotResults<RT, Validators, Params, Requests, undefined>>;
+    <
+      const Requests extends readonly PartialReadonlyConsumerRequest<
+        Params,
+        IdOfResourceType<RT[Covered]>
+      >[],
+    >(
+      requests: Requests,
+      options?: WrappedReadOptions,
+    ): Promise<SlotResults<RT, Validators, Params, Requests, never>>;
+  };
   close: () => Promise<void>;
 };
 
@@ -317,10 +453,10 @@ export const wrappedReadStartedAt: unique symbol = Symbol(
 
 /**
  * The read options that the client accepts: the public
- * {@link WrappedReadOptions}, plus the {@link wrappedReadStartedAt} key. The
+ * {@link WrappedCallOptions}, plus the {@link wrappedReadStartedAt} key. The
  * package does not export that symbol, so only an internal wrapper can set it.
  */
-export type ClientReadOptions = WrappedReadOptions & {
+export type ClientReadOptions = WrappedCallOptions & {
   readonly [wrappedReadStartedAt]?: PerformanceNow;
 };
 
@@ -417,7 +553,7 @@ export type ProducerBinding<
    */
   call: (
     requests: readonly ReachesProducerAsIs<LooseRequestFor<RT, Params>>[],
-  ) => Promise<readonly (LooseResultFor<RT, Validators, Params> | Error)[]>;
+  ) => Promise<readonly (LooseAnswerFor<RT, Validators, Params> | Error)[]>;
   /**
    * The accumulation settings of a producer that takes batches. Undefined
    * for a producer that takes one request per call.
@@ -432,18 +568,21 @@ type ProducerTrigger = Exclude<CacheProduceMessage["trigger"], "mixed">;
  * What one request's slot does with its cache lookup. {@link decideSlot}
  * computes it without side effects.
  *
- * - `fail`: the cache read failed and `onCacheReadFailure` is `"throw"`.
+ * - `fail`: the cache read failed, and `onCacheReadFailure` is `"throw"` or
+ *   the call is `onlyIfCached`.
  * - `serve`: a usable entry; no producer work.
  * - `serve-and-refresh`: serve a stale entry now, and refresh it in the
  *   background.
  * - `produce`: wait for the producer. `ifError` is the entry to serve if the
  *   producer fails.
+ * - `miss`: nothing usable, on an `onlyIfCached` call; no producer work.
  */
 export type SlotDecision<E> =
   | { readonly action: "fail"; readonly error: Error }
   | { readonly action: "serve"; readonly entry: E }
   | { readonly action: "serve-and-refresh"; readonly entry: E }
-  | { readonly action: "produce"; readonly ifError: E | undefined };
+  | { readonly action: "produce"; readonly ifError: E | undefined }
+  | { readonly action: "miss" };
 
 /** A decision that needs producer work: a refresh, or foreground work. */
 type ProducerSlotDecision<E> = Extract<
@@ -460,6 +599,7 @@ export function decideSlot<E>(
         readonly usableIfError?: E | undefined;
       }
     | Error,
+  onlyIfCached?: OnlyIfCached,
 ): SlotDecision<E> {
   if (lookup instanceof Error) return { action: "fail", error: lookup };
 
@@ -490,9 +630,17 @@ export function decideSlot<E>(
   // request, the promise for its response, and the entry store, and
   // can delete entries made invalid by the request that just passed
   // through?
-  if (lookup.usableWhileRevalidate !== undefined) {
+  if (
+    lookup.usableWhileRevalidate !== undefined &&
+    onlyIfCached?.onUsableWhileRevalidate !== "treat-as-miss"
+  ) {
     return { action: "serve-and-refresh", entry: lookup.usableWhileRevalidate };
   }
+
+  // Nothing usable without waiting on the producer, which onlyIfCached
+  // forbids. `usableIfError` is never served then: with no producer call,
+  // there is no error to fall back from.
+  if (onlyIfCached !== undefined) return { action: "miss" };
 
   return { action: "produce", ifError: lookup.usableIfError };
 }
@@ -506,10 +654,11 @@ type ServedFromCacheDisposition = Extract<
 /**
  * What one slot settled with: its result, its fetch disposition, and the
  * write behind the served entry that `onStore` reports. `write` is undefined
- * for an entry that is already persisted, and for an Error result.
+ * for an entry that is already persisted, for an Error result, and for an
+ * `onlyIfCached` miss, whose result is undefined.
  */
 type SlotRecord<E> = {
-  readonly result: E | Error;
+  readonly result: E | Error | undefined;
   readonly fetch: CacheFetchDisposition;
   readonly write: Promise<void> | undefined;
 };
@@ -526,6 +675,8 @@ type CallContext = {
    * skips the accumulation wait.
    */
   readonly expedite: boolean;
+  /** The call's `onlyIfCached` option, or undefined when it is off. */
+  readonly onlyIfCached: OnlyIfCached | undefined;
 };
 
 /** The context that the slots of one public call share. */
@@ -534,6 +685,7 @@ function callContext(callOptions: ClientReadOptions): CallContext {
     signal: callOptions.signal,
     joinInFlight: callOptions.joinInFlight,
     expedite: callOptions.autoBatch?.producer === false,
+    onlyIfCached: callOptions.onlyIfCached || undefined,
   };
 }
 
@@ -621,7 +773,8 @@ function assertOneResultPerRequest(
 /**
  * Publishes one producer call's `produce` message once the producer
  * settles. `results` is undefined when the producer call rejected, which
- * fails every request.
+ * fails every request. A single producer's failed primary has `outcome`
+ * `"error"` too, although its call resolved.
  *
  * `publish` would discard the message, but not before the argument was
  * built -- so the test has to be here, not left to the channel. The
@@ -633,7 +786,12 @@ function assertOneResultPerRequest(
 function publishProduce<
   // Structural, because `Item` is invariant in its input and result types.
   Item extends {
-    readonly input: { readonly work: ProducerWork<{ readonly id: string }> };
+    readonly input: {
+      readonly work: ProducerWork<{
+        readonly id: string;
+        readonly directives: ReadonlyDeep<ConsumerDirectives>;
+      }>;
+    };
     readonly submittedAt: number;
     readonly startedAt: number | undefined;
   },
@@ -643,6 +801,7 @@ function publishProduce<
   joinedCount: (item: Item) => number,
   autoBatched: boolean,
   startedAt: PerformanceNow,
+  outcome: CacheProduceMessage["outcome"],
   results: readonly unknown[] | undefined,
 ): void {
   if (!cacheProduceChannel.hasSubscribers) return;
@@ -660,13 +819,14 @@ function publishProduce<
     requests: works.map(({ request, resourceType }) => ({
       resourceType,
       resourceId: request.id,
+      directives: request.directives,
     })),
     collapsedRequestCount: sumBy(items, joinedCount),
     failedRequestCount:
       results === undefined
         ? items.length
         : results.filter((result) => result instanceof Error).length,
-    outcome: results === undefined ? "error" : "success",
+    outcome,
     durationMs: msSince(startedAt),
   });
 }
@@ -746,7 +906,7 @@ export function createProducerClient<
   // The client holds and sends each request as the object that
   // completeRequest returned; see ReachesProducerAsIs.
   type Request = ReachesProducerAsIs<LooseRequestFor<RT, Params>>;
-  type Result = LooseResultFor<RT, Validators, Params>;
+  type Answer = LooseAnswerFor<RT, Validators, Params>;
   type ResultEntry = LooseEntryFor<RT, Validators, Params>;
   type Lookup = CacheLookupResult<
     SpecForId<SpecOf<RT>, SpecOf<RT>["id"]>,
@@ -882,27 +1042,31 @@ export function createProducerClient<
       producerWorkKey(request, (params) => cache.normalizeParams(params)),
     invoke: async (items, { autoBatched }) => {
       const callStartedAt = performanceNow();
-      let results: readonly (Result | Error)[];
+      let answers: readonly (Answer | Error)[];
 
-      const publish = (results: readonly unknown[] | undefined) =>
+      const publish = (
+        outcome: CacheProduceMessage["outcome"],
+        results: readonly unknown[] | undefined,
+      ) =>
         publishProduce(
           cache.name,
           items,
           (item) => scheduler.joinedCount(item),
           autoBatched,
           callStartedAt,
+          outcome,
           results,
         );
 
       try {
-        results = await call(items.map((item) => item.input.work.request));
+        answers = await call(items.map((item) => item.input.work.request));
 
-        assertOneResultPerRequest(results, items.length);
+        assertOneResultPerRequest(answers, items.length);
       } catch (error) {
         // A rejected producer call fails every request in the invocation.
         // (A bulk producer should return Error elements for per-request
         // failures instead.)
-        publish(undefined);
+        publish("error", undefined);
 
         // A by-id-type producer routes ids itself and may throw a special
         // UnroutableIdError if the id can't be classified to a covered type.
@@ -916,50 +1080,77 @@ export function createProducerClient<
       // Share one fallback date with the actual write and any later pending
       // lookup. Lazy normalization must not reset the resource's age.
       const now = new Date();
-      const prepared = results.map((result, index) => {
-        if (result instanceof Error) return result;
+      const withDates = (
+        resources: readonly ProducerResultResource<
+          SpecOf<RT>,
+          Validators,
+          Params
+        >[],
+      ) =>
+        resources.map((resource) => ({
+          ...resource,
+          date: resource.date ?? now,
+        }));
+
+      // Each request's result, and the resources that its answer adds to the
+      // write. An Error slot adds none. A failed primary's result is its
+      // error, so every later step treats it like an Error slot, but its
+      // supplementals are still stored.
+      const prepared = answers.map((answer, index) => {
+        if (answer instanceof Error) return { result: answer, resources: [] };
 
         const id = items[index]!.input.work.request.id;
         try {
-          const resources = requestPairedProducerResultToResources<
-            SpecOf<RT>,
-            Validators,
-            Params
-          >(result, id).map((resource) => ({
-            ...resource,
-            date: resource.date ?? now,
-          }));
+          if (isFailedPrimaryProducerResult(answer)) {
+            return {
+              result: answer.error,
+              resources: withDates(answer.supplementalResources),
+            };
+          }
+
+          const resources = withDates(
+            requestPairedProducerResultToResources<
+              SpecOf<RT>,
+              Validators,
+              Params
+            >(answer, id),
+          );
           const entry =
             primaryNormalizedResultResourceFromRequestPairedProducerResult<
               SpecOf<RT>,
               Validators,
               Params,
               SpecOf<RT>["id"]
-            >((vary) => cache.normalizeVary(vary), result, id, now);
-          return { entry, resources };
+            >((vary) => cache.normalizeVary(vary), answer, id, now);
+          return { result: entry, resources };
         } catch (error) {
           // Like an Error slot from the producer, a result that fails to
           // normalize fails only its own slot, even for a contract error:
           // automatic batching merges unrelated callers into one invocation.
           // The slot's own callers still reject their whole public call,
           // through the contract-error rethrow in each slot pipeline.
-          return asError(error);
+          return { result: asError(error), resources: [] };
         }
       });
 
       // Published after normalization, so that a slot that fails to
-      // normalize counts as failed.
-      publish(prepared);
-
-      // Extract all resources to store (main resources + supplemental
-      // resources), but NOT requests that failed.
-      const resources = prepared.flatMap((result) =>
-        result instanceof Error ? [] : result.resources,
+      // normalize counts as failed. For a single producer, a failed primary
+      // is the same as a producer call that threw its error.
+      const singleFailedPrimary =
+        batching === undefined &&
+        answers.some(
+          (answer) =>
+            !(answer instanceof Error) && isFailedPrimaryProducerResult(answer),
+        );
+      publish(
+        singleFailedPrimary ? "error" : "success",
+        prepared.map(({ result }) => result),
       );
-      const stored = store(resources);
 
-      return prepared.map((result) =>
-        result instanceof Error ? result : { entry: result.entry, stored },
+      const stored = store(prepared.flatMap(({ resources }) => resources));
+
+      return prepared.map(({ result }) =>
+        result instanceof Error ? result : { entry: result, stored },
       );
     },
   });
@@ -1015,6 +1206,7 @@ export function createProducerClient<
       cache: cache.name,
       resourceType: item.resourceType,
       resourceId: item.request.id,
+      directives: item.request.directives,
       collapsed: item.joined,
       disposition: "aborted",
       directivesImpliedBypass: item.bypass,
@@ -1031,6 +1223,7 @@ export function createProducerClient<
       cache: cache.name,
       resourceType: item.resourceType,
       resourceId: item.request.id,
+      directives: item.request.directives,
       collapsed: item.joined,
       ...fetch,
       durationMs: msSince(startedAt),
@@ -1047,13 +1240,15 @@ export function createProducerClient<
     ifError: undefined,
   };
 
+  const MISS: SlotDecision<ResultEntry> = { action: "miss" };
+
   /**
    * Decides one slot from its cache read. It rejects only for an abort or a
    * contract violation, which reject the whole public call.
    */
   const decide = async (
     read: Promise<Lookup>,
-    signal: AbortSignal | undefined,
+    { signal, onlyIfCached }: CallContext,
   ): Promise<SlotDecision<ResultEntry>> => {
     let lookup: Lookup;
     try {
@@ -1064,12 +1259,13 @@ export function createProducerClient<
       signal?.throwIfAborted();
       if (isContractError(error)) throw error;
       // For "call-producer", act as if the cache returned no results, so
-      // that the slot falls through to the producer.
-      return onCacheReadFailure === "throw"
+      // that the slot falls through to the producer. Under onlyIfCached, that
+      // fallback is off limits, and a miss would misreport the outage.
+      return onCacheReadFailure === "throw" || onlyIfCached !== undefined
         ? { action: "fail", error: asError(error) }
         : PRODUCE_UNCACHED;
     }
-    return decideSlot(lookup);
+    return decideSlot(lookup, onlyIfCached);
   };
 
   /**
@@ -1113,7 +1309,7 @@ export function createProducerClient<
     disposition: ServedFromCacheDisposition,
   ): SlotRecord<ResultEntry> => ({
     result: entry,
-    fetch: { disposition, vary: entry.vary },
+    fetch: { disposition, ...servedEntryAttribution(entry) },
     write: cache.writeFor(entry),
   });
 
@@ -1147,6 +1343,16 @@ export function createProducerClient<
         // joiner cancellation. Nothing awaits it.
         logRefreshFailure(logger, requestProducer(item, decision, call));
         return serve(decision.entry, "served-stale-while-revalidating");
+      }
+      case "miss": {
+        return {
+          result: undefined,
+          fetch: {
+            disposition: "missed-on-only-if-cached",
+            directivesImpliedBypass: item.bypass,
+          },
+          write: undefined,
+        };
       }
       case "produce": {
         const outcome = requestProducer(item, decision, call);
@@ -1200,7 +1406,8 @@ export function createProducerClient<
 
   /**
    * One slot's whole pipeline: read the cache and decide, then execute the
-   * decision. A bypass slot skips the read.
+   * decision. A bypass slot skips the read; under `onlyIfCached`, it misses,
+   * because only the producer could satisfy it.
    *
    * Every slot reads with its own `Cache.get`, so a slot settles when its
    * own Store call does, with no whole-set barrier. The reads of one call
@@ -1215,8 +1422,10 @@ export function createProducerClient<
     // slot never requests producer work synchronously inside the public
     // call, also when a producer makes that call from its own body.
     const decided = await (item.bypass
-      ? PRODUCE_UNCACHED
-      : decide(cache.get(item.request, readOptions), call.signal));
+      ? call.onlyIfCached === undefined
+        ? PRODUCE_UNCACHED
+        : MISS
+      : decide(cache.get(item.request, readOptions), call));
     call.signal?.throwIfAborted();
     return executeSlot(item, decided, call);
   };
@@ -1226,7 +1435,7 @@ export function createProducerClient<
     input: PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>,
     callOptions: ClientReadOptions,
     startedAt: PerformanceNow,
-  ): Promise<ResultEntry> => {
+  ): Promise<ResultEntry | undefined> => {
     const { signal } = callOptions;
     const call = callContext(callOptions);
     const item = prepare(input);
@@ -1260,7 +1469,7 @@ export function createProducerClient<
     inputs: readonly PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>[],
     callOptions: ClientReadOptions,
     startedAt: PerformanceNow,
-  ): Promise<(ResultEntry | Error)[]> => {
+  ): Promise<(ResultEntry | Error | undefined)[]> => {
     const { signal } = callOptions;
     const call = callContext(callOptions);
     const items = inputs.map(prepare);

@@ -25,8 +25,13 @@ import {
 import { wrapSingleProducer } from "./wrapSingleProducer.js";
 
 export type {
+  MaybeOnlyIfCachedCallOptions,
+  OnlyIfCached,
+  OnlyIfCachedCallOptions,
+  OnlyIfCachedOffCallOptions,
   OnStore,
   ProducerClientOptions,
+  WrappedCallOptions,
   WrappedProducerClient,
   WrappedReadOptions,
 } from "./producerClient.js";
@@ -68,6 +73,29 @@ export type WrapProducerOptions<
  * `read` channel. Bypass requests still collapse (only with
  * identical-directive peers, because the collapse key includes directives),
  * and their results are still stored.
+ *
+ * ## Cache-only reads
+ *
+ * A caller that must not wait on the origin passes `onlyIfCached` (see
+ * `OnlyIfCached`). Each request is then answered only from the cache,
+ * including writes still in flight, and is `undefined` instead of calling the
+ * producer when nothing usable is cached. The option is per call because only
+ * the caller knows whether it can afford the origin: the cache itself has no
+ * notion of one.
+ *
+ * ## A producer result is returned without a check
+ *
+ * When a request falls through to the producer, the client returns the
+ * producer's result. It does not check that result against the caller's
+ * directives. So the caller can get a result that is already stale, for
+ * example one with `initialAge: 1` and `freshUntilAge: 0`. This is true even
+ * when the caller sent `maxAge: 0`: that directive forces a producer call, but
+ * it does not make the client reject the producer's answer. The returned
+ * entry carries `initialAge` and `date` (and the producer's `directives`), so
+ * a caller that needs a fresh result can compute the entry's age and decide
+ * what to do. The client has no option to throw instead.
+ *
+ * ## Scheduling and sharing
  *
  * Single producers dispatch promptly. Bulk producers accumulate ready work by
  * default, separately from Store accumulation. autoBatch.producer: false

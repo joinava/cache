@@ -2,6 +2,10 @@ import {
   getFromGetMany,
   wrappedReadStartedAt,
   type ClientReadOptions,
+  type MaybeOnlyIfCachedCallOptions,
+  type OnlyIfCachedCallOptions,
+  type OnlyIfCachedOffCallOptions,
+  type WrappedCallOptions,
   type WrappedReadOptions,
 } from "./producerClient.js";
 import pLimit from "p-limit";
@@ -24,6 +28,7 @@ import type {
   AnyValidators,
   ConsumerDirectives,
   Entry,
+  FailedPrimaryProducerResult,
   RequestPairedProducerResult,
 } from "../types/index.js";
 import {
@@ -258,9 +263,23 @@ type HashedInputProducerProblems<
           };
     }[Meta["covered"] & ResourceTypeName<RT>];
 
-type HashedReadOptions = WrappedReadOptions & {
-  directives?: ConsumerDirectives;
-};
+/**
+ * A hashed-input wrapper's per-call options: the underlying client's, plus
+ * call-level `directives` (an input carries none of its own).
+ */
+type HashedInputCallOptions<Base> = Base & { directives?: ConsumerDirectives };
+
+/** The entry a hashed-input wrapper returns for one input. */
+type HashedInputEntry<
+  RT extends ResourceTypes,
+  MintedId,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+> = Entry<
+  SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
+  Validators,
+  Params
+>;
 
 /**
  * The object a hashed-input wrapper returns. `Extract` rather than `&` when
@@ -275,28 +294,60 @@ type WrappedHashedInputProducer<
   Validators extends AnyValidators,
   Params extends AnyParams,
 > = {
-  get: (
-    input: Input,
-    options?: HashedReadOptions,
-  ) => Promise<
-    Entry<
-      SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
-      Validators,
-      Params
-    >
-  >;
-  getMany: <const Inputs extends readonly Input[]>(
-    inputs: Inputs,
-    options?: HashedReadOptions,
-  ) => Promise<{
-    -readonly [K in keyof Inputs]:
-      | Entry<
-          SpecForId<SpecOf<RT>, Extract<MintedId, SpecOf<RT>["id"]>>,
-          Validators,
-          Params
-        >
-      | Error;
-  }>;
+  get: {
+    (
+      input: Input,
+      options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+    ): Promise<HashedInputEntry<RT, MintedId, Validators, Params> | undefined>;
+    (
+      input: Input,
+      options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+    ): Promise<HashedInputEntry<RT, MintedId, Validators, Params>>;
+    (
+      input: Input,
+      options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+    ): Promise<HashedInputEntry<RT, MintedId, Validators, Params> | undefined>;
+    (
+      input: Input,
+      options?: HashedInputCallOptions<WrappedReadOptions>,
+    ): Promise<HashedInputEntry<RT, MintedId, Validators, Params>>;
+  };
+  getMany: {
+    <const Inputs extends readonly Input[]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedInputEntry<RT, MintedId, Validators, Params>
+        | Error
+        | undefined;
+    }>;
+    <const Inputs extends readonly Input[]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedInputEntry<RT, MintedId, Validators, Params>
+        | Error;
+    }>;
+    <const Inputs extends readonly Input[]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedInputEntry<RT, MintedId, Validators, Params>
+        | Error
+        | undefined;
+    }>;
+    <const Inputs extends readonly Input[]>(
+      inputs: Inputs,
+      options?: HashedInputCallOptions<WrappedReadOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedInputEntry<RT, MintedId, Validators, Params>
+        | Error;
+    }>;
+  };
   close: () => Promise<void>;
 };
 
@@ -307,8 +358,9 @@ type HashedBranchEntry<
   Input,
 > = {
   [K in Meta["covered"]]: Input extends Meta["inputs"][K]
-    ? Entry<
-        SpecForId<SpecOf<RT>, Extract<Meta["mintedIds"][K], SpecOf<RT>["id"]>>,
+    ? HashedInputEntry<
+        RT,
+        Meta["mintedIds"][K],
         Meta["validators"],
         Meta["params"]
       >
@@ -319,18 +371,60 @@ type WrappedHashedBranches<
   RT extends ResourceTypes,
   Meta extends HashedInputProducerMeta,
 > = {
-  get: <Input extends Meta["inputs"][Meta["covered"]]>(
-    input: Input,
-    options?: HashedReadOptions,
-  ) => Promise<HashedBranchEntry<RT, Meta, Input>>;
-  getMany: <const Inputs extends readonly Meta["inputs"][Meta["covered"]][]>(
-    inputs: Inputs,
-    options?: HashedReadOptions,
-  ) => Promise<{
-    -readonly [K in keyof Inputs]:
-      | HashedBranchEntry<RT, Meta, Inputs[K]>
-      | Error;
-  }>;
+  get: {
+    <Input extends Meta["inputs"][Meta["covered"]]>(
+      input: Input,
+      options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+    ): Promise<HashedBranchEntry<RT, Meta, Input> | undefined>;
+    <Input extends Meta["inputs"][Meta["covered"]]>(
+      input: Input,
+      options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+    ): Promise<HashedBranchEntry<RT, Meta, Input>>;
+    <Input extends Meta["inputs"][Meta["covered"]]>(
+      input: Input,
+      options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+    ): Promise<HashedBranchEntry<RT, Meta, Input> | undefined>;
+    <Input extends Meta["inputs"][Meta["covered"]]>(
+      input: Input,
+      options?: HashedInputCallOptions<WrappedReadOptions>,
+    ): Promise<HashedBranchEntry<RT, Meta, Input>>;
+  };
+  getMany: {
+    <const Inputs extends readonly Meta["inputs"][Meta["covered"]][]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<OnlyIfCachedCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedBranchEntry<RT, Meta, Inputs[K]>
+        | Error
+        | undefined;
+    }>;
+    <const Inputs extends readonly Meta["inputs"][Meta["covered"]][]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<OnlyIfCachedOffCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedBranchEntry<RT, Meta, Inputs[K]>
+        | Error;
+    }>;
+    <const Inputs extends readonly Meta["inputs"][Meta["covered"]][]>(
+      inputs: Inputs,
+      options: HashedInputCallOptions<MaybeOnlyIfCachedCallOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedBranchEntry<RT, Meta, Inputs[K]>
+        | Error
+        | undefined;
+    }>;
+    <const Inputs extends readonly Meta["inputs"][Meta["covered"]][]>(
+      inputs: Inputs,
+      options?: HashedInputCallOptions<WrappedReadOptions>,
+    ): Promise<{
+      -readonly [K in keyof Inputs]:
+        | HashedBranchEntry<RT, Meta, Inputs[K]>
+        | Error;
+    }>;
+  };
   close: () => Promise<void>;
 };
 
@@ -547,7 +641,8 @@ export function wrapHashedInputProducer<
             Validators,
             Params,
             SpecForId<SpecOf<RT>, MintedId>,
-            SpecOf<RT>
+            SpecOf<RT>,
+            ErrorType
           >
         | ErrorType
       )[]
@@ -736,7 +831,7 @@ export function wrapHashedInputProducer(
     inputs: readonly never[],
     admitted: () => void,
     startedAt: PerformanceNow,
-    callOptions?: HashedReadOptions,
+    callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
     const signal = callOptions?.signal;
     signal?.throwIfAborted();
@@ -785,7 +880,7 @@ export function wrapHashedInputProducer(
 
   const getMany = (
     inputs: readonly never[],
-    callOptions?: HashedReadOptions,
+    callOptions?: HashedInputCallOptions<WrappedCallOptions>,
   ) => {
     if (closed) {
       return Promise.reject(
@@ -831,9 +926,10 @@ export function wrapHashedInputProducer(
 
 /**
  * Builds the function that turns a {@link HashedInputProducerResult} into the
- * plain {@link RequestPairedProducerResult} the underlying producer machinery
- * expects, by hashing each supplemental resource's `input` -- with the
- * producing branch's own `hashInput` -- into its storage id.
+ * plain {@link RequestPairedProducerResult} (or `FailedPrimaryProducerResult`)
+ * the underlying producer machinery expects, by hashing each supplemental
+ * resource's `input` -- with the producing branch's own `hashInput` -- into
+ * its storage id.
  *
  * The casts reconstruct the canonical result shape from the hashed-input result
  * (which differs only by how supplementals are keyed); TS can't track the
@@ -858,11 +954,14 @@ function makeSupplementalHasher<Input>(
       AnyParams
     >,
   ): Promise<
-    RequestPairedProducerResult<CacheSpec, AnyValidators, AnyParams>
+    | RequestPairedProducerResult<CacheSpec, AnyValidators, AnyParams>
+    | FailedPrimaryProducerResult<CacheSpec, AnyValidators, AnyParams>
   > => {
     const { supplementalResources, ...primary } = result;
     if (!supplementalResources || supplementalResources.length === 0) {
-      return primary as unknown as RequestPairedProducerResult<
+      // The whole result, not `primary`: a failed primary must keep its
+      // (empty) `supplementalResources` array.
+      return result as unknown as RequestPairedProducerResult<
         CacheSpec,
         AnyValidators,
         AnyParams

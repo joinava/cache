@@ -15,12 +15,12 @@ When authoring a new store, there are a few concepts you'll need to know; a stan
 Implement exactly one primitive: `get(request, options?)` or `getMany(requests, options?)`.
 A request contains `{ id, params }`, with normalized parameters. Options may contain an AbortSignal.
 MemoryStore uses a single primitive. PostgresStore and SqliteStore use a bulk primitive.
-The exported `getOne` and `getMany` adapters support either capability without automatic accumulation.
+The Cache adapts to either primitive, so read through a Cache. The package exports no adapter for reading a Store directly.
 
 Bulk output must contain exactly one entry array or Error per input position. Keep duplicate requests and empty arrays for misses.
 Do not return sparse arrays. If any required variant fails decoding or matching, fail the entire affected request slot.
 Preserve completed slots after an ordinary SQL chunk failure and continue subsequent chunks without retries.
-Cancellation stops subsequent chunk dispatch and rejects. Package-detected contract violations also reject.
+The signal in `options` aborts only when every read in the call has been cancelled; it is absent if any read has no signal. Cancellation stops subsequent chunk dispatch and rejects. Package-detected contract violations also reject.
 The Cache converts whole operational read failures into positional Error slots with one shared Error instance.
 Each Store invocation returns one complete array; callers cannot observe successful chunks before it settles.
 
@@ -56,12 +56,12 @@ When making performance/implementation tradeoffs, consider that the following as
     - The number of variants for a resource can be unboundedly-large. This happens especially for resources that have one variant _per user_ (i.e., vary on a param like `user-id` or, in the HTTP context, `Authorization` or `Cookie`). Therefore, assuming the entries are stored in some backing database, it's generally not safe to simply load all the entries for a given resource into JS memory and filter them there. (However, a Store could do this if it put some limit on how many entries it would load per resource in a `get()` call -- at the expense of artificially lowering the hit rate in these sorts of cases by not returning all matching entries.)
 
 3.  Declare `getMany` when bulk work can reduce physical I/O. Cache uses this capability to select automatic accumulation.
-    Declare only `get` when each request needs independent work. The raw adapter supplies bounded-concurrency bulk reads with cooperative fairness.
+    Declare only `get` when each request needs independent work. The Cache then makes one Store call per request, also for `Cache.getMany`. These calls run concurrently, without a limit unless the Cache sets `maxConcurrentStoreReads`.
     Do not add a redundant `getMany` implementation that loops over `get`.
 
     A SQL store can join a `VALUES` table of `(request_index, resource_id, params)` against its entries and filter vary requirements in the database. PostgresStore supports null-as-absence and groups results by request index. An empty stored `vary` always matches; PostgresStore checks `vary = '{}'::jsonb` before its general predicate to avoid scanning fields for that common case. This shortcut is distinct from empty request params, which must also match null-only vary objects. This keeps nonmatching payloads out of Node. Bound parameters must be budgeted per request, with chunking for large calls. Duplicate requests can duplicate matching payloads. SqliteStore instead fetches candidate variants and filters them in its worker; the variant-count caveat above still applies to that approach. SQL text bindings may replace lone UTF-16 surrogates with U+FFFD. Never normalize request IDs to reproduce that conversion: distinct IDs must not become hits for each other. Compare returned SQL IDs and persisted entry IDs exactly against the original request ID. Unsupported strings may produce misses or errors; false hits are never acceptable.
 
-    The declared primitive must return every matching entry for each successful request. The store-conformance suite checks equivalent scalar and bulk adapter results.
+    The declared primitive must return every matching entry for each successful request. The store-conformance suite checks that single and bulk reads give equivalent results.
 
 ## Gotchas for stores that serialize entries as JSON
 
@@ -81,7 +81,7 @@ To handle this, call the exported `restoreInfinityInDirectives` helper on the pa
 ## Store shutdown
 
 Implement `close(): Promise<void>` without a timeout. Release owned resources to completion. `Cache.close()` calls it after the Cache drains its own work. The Store type does not require `Symbol.asyncDispose`.
-MemoryStore stops its cleanup timer. PostgresStore leaves the supplied pool open because the caller owns it.
+MemoryStore stops its cleanup timer. PostgresStore waits for its background work (the expiry sweep and the index build) and leaves the supplied pool open because the caller owns it.
 SQLite drains accepted worker tasks, checkpoints its writer, and terminates idle workers without a forced deadline.
 
 Applications close producer clients before their Cache. Cache close drains accepted reads, writes, and deletes before Store cleanup.

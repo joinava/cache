@@ -9,6 +9,7 @@ import {
   publishCacheRead,
   readOutcomeOf,
   publishCacheStoreEntry,
+  type CacheStoreEntryComparison,
 } from "../diagnostics.js";
 import type { ReadonlyConsumerRequest } from "../types/03_ConsumerRequest.js";
 import {
@@ -239,6 +240,7 @@ export default class Cache<
   readonly #onGetAfterClose: "throw" | "act-empty";
   readonly #onStoreAfterClose: "throw" | "no-op";
   readonly #resourceTypeEntries: ResourceTypesEntries<RT>;
+  readonly #staleCeiling: ((id: string) => number | undefined) | undefined;
 
   /**
    * Names this cache instance (≈ the backing table) in every diagnostics
@@ -304,12 +306,24 @@ export default class Cache<
     this.name = options.name;
     this.resourceTypes = options.resourceTypes;
     this.#resourceTypeEntries = resourceTypesEntries(options.resourceTypes);
+    this.#staleCeiling = options.staleCeiling;
     this.normalizeParamName = options.normalizeParamName ?? ((it) => it);
     this.normalizeParamValue =
       options.normalizeParamValue ??
       (<K extends keyof Params>(_name: K, v: AnyParamValue) =>
         v as Params[K] & AnyParamValue);
     this.#pending = new PendingResources(this.normalizeVary);
+  }
+
+  /** The checked `staleCeiling` of one resource; undefined means no cap. */
+  #staleCeilingFor(id: string): number | undefined {
+    const ceiling = this.#staleCeiling?.(id);
+    if (ceiling !== undefined && !(Number.isFinite(ceiling) && ceiling >= 0)) {
+      throw new RangeError(
+        "staleCeiling must return a finite nonnegative number or undefined",
+      );
+    }
+    return ceiling;
   }
 
   // Create this as an instance member to get `this` binding
@@ -786,8 +800,21 @@ export default class Cache<
    * producer minting a malformed id can't write a permanently unreadable
    * row).
    *
-   * Emits one `store-entry` diagnostics message PER entry (see
-   * `CACHE_STORE_ENTRY_CHANNEL_NAME`).
+   * An entry whose retention time (`calculateStoreFor`) is 0 is not passed to
+   * the backing store. Such an entry can never be served. There are two cases:
+   * - its `initialAge` has reached the producer's `storeFor` (for example,
+   *   `storeFor: 0`). This check does not count the time since `date`;
+   * - its producer set `maxStale`, it has no validators, and its age is past
+   *   `freshUntilAge + maxStale.ifError`. The cache limits every consumer's
+   *   `maxStale` to the producer's, so no request can accept the entry.
+   * A stale entry that some `maxStale` request could still accept has a
+   * retention time above 0, and the store gets it as before. Passing a
+   * never-servable entry on would let a store that keeps one entry per
+   * `(id, vary)` slot replace a usable stored entry with it. Its result slot
+   * is `{}`, like a duplicate that a store drops.
+   *
+   * Emits one `store-entry` diagnostics message PER entry passed to the
+   * backing store (see `CACHE_STORE_ENTRY_CHANNEL_NAME`).
    *
    * Until the write settles, `get` and `getMany` also find `data` (see
    * `#pending`). A resource without a `date` gets one write time, which both
@@ -845,31 +872,42 @@ export default class Cache<
       entriesWithTimes,
     );
 
-    // `store()` already tracks this whole method, so close() waits for it.
-    const results = await this.#dataStore.store(entriesWithTimes);
+    // The indexes, into `data`, of the entries the backing store receives.
+    const retainedIndexes = entriesWithTimes.flatMap(
+      ({ maxStoreForSeconds }, i) => (maxStoreForSeconds > 0 ? [i] : []),
+    );
+    const retained = retainedIndexes.map((i) => entriesWithTimes[i]!);
 
-    // The results array is parallel to the input entries (see Store.store).
-    // One message PER ENTRY -- primary plus every supplemental -- so this is
-    // the package's other O(entries) diagnostics payload, and `publish` would
-    // discard each message without preventing its construction. Hence the
-    // subscriber test around the whole loop rather than inside it.
+    // `store()` already tracks this whole method, so close() waits for it.
+    const retainedResults =
+      retained.length === 0 ? [] : await this.#dataStore.store(retained);
+
+    // The store's results array is parallel to `retained` (see Store.store).
+    // One message PER RETAINED ENTRY -- primary plus every supplemental -- so
+    // this is the package's other O(entries) diagnostics payload, and
+    // `publish` would discard each message without preventing its
+    // construction. Hence the subscriber test around the whole loop rather
+    // than inside it.
     if (cacheStoreEntryChannel.hasSubscribers) {
-      results.forEach(({ relationshipToExistingStoredData }, i) => {
-        // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
+      retainedResults.forEach((result, j) => {
+        const i = retainedIndexes[j]!;
         const { entry } = entriesWithTimes[i]!;
         publishCacheStoreEntry({
           cache: this.name,
-          // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
           resourceType: resourceTypes[i]!,
           resourceId: entry.id,
           vary: entry.vary,
           validators: entry.validators,
-          relationshipToExistingStoredData,
+          ...storeEntryComparison(result, entryUtils.birthDate(entry)),
         });
       });
     }
 
-    return results;
+    // The returned array is parallel to `data`. A skipped entry gets `{}`.
+    const resultByIndex = new Map(
+      retainedResults.map((result, j) => [retainedIndexes[j], result]),
+    );
+    return data.map((_, i) => resultByIndex.get(i) ?? {});
   }
 
   /**
@@ -1001,6 +1039,7 @@ export default class Cache<
       >[],
       request.directives,
       new Date(),
+      this.#staleCeilingFor(request.id),
     ).result;
   }
 
@@ -1084,6 +1123,7 @@ export default class Cache<
       entries,
       directives,
       now,
+      this.#staleCeilingFor(target.id),
     );
     this.#logger("trace", "classified stored entries for request", {
       requestIndex: target.requestIndex,
@@ -1157,3 +1197,26 @@ export type GetManyResults<
         Params
       >;
 };
+
+/** The comparison fields of an entry's `store-entry` message. */
+function storeEntryComparison(
+  result: StoreEntryResult,
+  newDataBirthDate: Date,
+): CacheStoreEntryComparison {
+  if (result.existingStoredDataBirthDate === undefined) {
+    return {
+      relationshipToExistingStoredData: result.relationshipToExistingStoredData,
+    };
+  }
+  const age = entryUtils.age(
+    { date: result.existingStoredDataBirthDate, initialAge: 0 },
+    newDataBirthDate,
+  );
+  return {
+    relationshipToExistingStoredData: result.relationshipToExistingStoredData,
+    // Producers supply `date` and `initialAge` unchecked, so the new entry's
+    // birth date can be an invalid Date. NaN would pass a subscriber's range
+    // checks.
+    ...(Number.isFinite(age) && { ageOfExistingStoredData: age }),
+  };
+}

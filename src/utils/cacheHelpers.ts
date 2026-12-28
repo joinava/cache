@@ -6,8 +6,10 @@ import type {
   CacheSpec,
   ConsumerDirectives,
   Entry,
+  NormalizedVary,
 } from "../types/index.js";
 import {
+  age,
   birthDate,
   classify,
   EntryClassification,
@@ -28,6 +30,17 @@ export type CacheLookupResult<
   usableIfError?: Entry<MatchingSpecs, Validators, Params> | undefined;
   validatable: Entry<MatchingSpecs, Validators, Params>[];
 };
+
+/**
+ * What a fetch message says about the stored entry it was answered with. Every
+ * cache-served publish site spreads this, so none can report one field without
+ * the other. Call it when the entry is served: `age` is measured to now.
+ */
+export function servedEntryAttribution(
+  entry: Entry<CacheSpec, AnyValidators, AnyParams>,
+): { vary: NormalizedVary<AnyParams>; age: number } {
+  return { vary: entry.vary, age: age(entry, new Date()) };
+}
 
 /** Select the newest suitable entry; equal birth dates select the later candidate. */
 function bestEntry<
@@ -73,9 +86,10 @@ export function classifyCacheEntries<
   entries: readonly Entry<Spec, Validators, Params>[],
   directives: ReadonlyDeep<ConsumerDirectives>,
   now: Date,
+  staleCeiling?: number,
 ) {
   const classifiedEntries = groupBy(entries, (entry) =>
-    classify(entry, directives, now),
+    classify(entry, directives, now, staleCeiling),
   );
   return {
     result: selectCacheLookup({

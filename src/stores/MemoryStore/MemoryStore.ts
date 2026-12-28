@@ -15,8 +15,8 @@ import {
 } from "../../types/index.js";
 import {
   birthDate,
+  compareWithStored,
   validatorsAsStored,
-  validatorsEqual,
 } from "../../utils/normalizedProducerResultResourceHelpers.js";
 import type { JsonOf } from "../../utils/utils.js";
 import {
@@ -285,14 +285,12 @@ export default class MemoryStore<
     if (existing === undefined) {
       return { relationshipToExistingStoredData: "is-new" };
     }
-    return {
-      relationshipToExistingStoredData: validatorsEqual(
-        validatorsAsStored(existing[0].validators),
-        newValidators,
-      )
-        ? "unchanged"
-        : "changed",
-    };
+    const { validators, date, initialAge } = existing[0];
+    return compareWithStored(newValidators, {
+      validators: validatorsAsStored(validators),
+      date,
+      initialAge,
+    });
   }
 
   public async delete(id: Spec["id"]) {

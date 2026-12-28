@@ -12,6 +12,7 @@ import type {
   NormalizedProducerMaxStale,
   NormalizedProducerResultResource,
 } from "../types/06_Normalization.js";
+import type { StoreEntryResult } from "../types/07_Store.js";
 import { normalizeConsumerMaxStale } from "./normalization.js";
 
 type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<
@@ -26,7 +27,9 @@ type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<
  * was created, if the NormalizedProducerResultResource was created by a cache
  * that had already been holding the origin's result for some time.
  */
-export function birthDate(it: AnyNormalizedProducerResultResource) {
+export function birthDate(
+  it: Pick<AnyNormalizedProducerResultResource, "date" | "initialAge">,
+) {
   return new Date(it.date.valueOf() - it.initialAge * 1000);
 }
 
@@ -34,7 +37,10 @@ export function birthDate(it: AnyNormalizedProducerResultResource) {
  * Returns the amount of time between the time when the resource was generated
  * _at the origin_ and the provided date.
  */
-export function age(it: AnyNormalizedProducerResultResource, at: Date) {
+export function age(
+  it: Pick<AnyNormalizedProducerResultResource, "date" | "initialAge">,
+  at: Date,
+) {
   return (at.valueOf() - birthDate(it).valueOf()) / 1000;
 }
 
@@ -106,6 +112,49 @@ export function validatorsEqual(
 }
 
 /**
+ * The fields of a stored entry that {@link compareWithStored} reads, as the
+ * store holds them. The time fields allow `null` because JSON turns a NaN or
+ * infinite `initialAge`, and an invalid `date`, into `null`.
+ */
+export type StoredEntryForComparison = {
+  readonly validators: Partial<AnyValidators>;
+  readonly date: Date | string | null;
+  readonly initialAge: number | null;
+};
+
+/**
+ * What a store reports when it writes an entry with non-empty validators over
+ * `stored`. Shared by every store, so that they agree on the comparison and on
+ * when the stored entry's birth date is unknown: it is omitted if a producer
+ * gave an unusable `date` or `initialAge`, since reading a serialized `null`
+ * back as 1970 or 0 would give a plausible but wrong age.
+ *
+ * As for {@link validatorsEqual}, both validators must be in their
+ * JSON-serialized form.
+ */
+export function compareWithStored(
+  newValidators: Partial<AnyValidators>,
+  stored: StoredEntryForComparison,
+): StoreEntryResult {
+  const relationshipToExistingStoredData = validatorsEqual(
+    stored.validators,
+    newValidators,
+  )
+    ? "unchanged"
+    : "changed";
+  if (stored.date === null || stored.initialAge === null) {
+    return { relationshipToExistingStoredData };
+  }
+  const existingStoredDataBirthDate = birthDate({
+    date: new Date(stored.date),
+    initialAge: stored.initialAge,
+  });
+  return Number.isNaN(existingStoredDataBirthDate.valueOf())
+    ? { relationshipToExistingStoredData }
+    : { relationshipToExistingStoredData, existingStoredDataBirthDate };
+}
+
+/**
  * Returns the validators as they survive JSON serialization. Validator values
  * are JSON by contract, but `undefined` values are expressible from JS and
  * are silently dropped when an entry is persisted. Change detection operates
@@ -123,9 +172,15 @@ export function validatorsAsStored(
   return JSON.parse(JSON.stringify(validators)) as Partial<AnyValidators>;
 }
 
+/**
+ * Whether the entry is fresh at `at`. As in HTTP, an entry is fresh while its
+ * age is below its freshness lifetime (RFC 9111, section 4.2:
+ * `response_is_fresh = (freshness_lifetime > current_age)`). So an entry with
+ * `freshUntilAge: 0` is never fresh, not even in the instant it is stored.
+ */
 export function isFresh(it: AnyNormalizedProducerResultResource, at: Date) {
   const ageAt = age(it, at);
-  return ageAt >= 0 && ageAt <= it.directives.freshUntilAge;
+  return ageAt >= 0 && ageAt < it.directives.freshUntilAge;
 }
 
 // Note: Unusable entries may still have validation info; in that way, they
@@ -149,6 +204,7 @@ export function classify(
   entry: AnyNormalizedProducerResultResource,
   consumerDirs: ReadonlyDeep<ConsumerDirectives>,
   at: Date,
+  staleCeiling = Infinity,
 ) {
   const producerDirs = entry.directives;
 
@@ -178,8 +234,9 @@ export function classify(
   );
 
   // A fresh entry (by the effective freshness), and which we've already checked
-  // satisifies the consumer's maxAge, is always usable.
-  if (ageAtDate <= effectiveFreshUntilAge) {
+  // satisifies the consumer's maxAge, is always usable. As in `isFresh`, an
+  // entry is fresh only while its age is below the freshness lifetime.
+  if (ageAtDate < effectiveFreshUntilAge) {
     return EntryClassification.Usable;
   }
 
@@ -220,12 +277,16 @@ export function classify(
         }));
 
   const staleness = ageAtDate - effectiveFreshUntilAge;
+  if (staleness >= staleCeiling) return EntryClassification.Unusable;
 
   // Use maxStale value that are the minimums of the consumer and producer's
   // respective maxStale entries, to make sure we're satisfying both parties'
-  // requirements.
+  // requirements. Each window is half-open, like the freshness lifetime: a
+  // window of N seconds covers staleness from 0 up to, but not including, N.
+  // So a window of 0 never applies, and an entry stops being potentially
+  // useful at the age that `potentiallyUsefulFor` computes.
   if (
-    staleness <=
+    staleness <
     Math.min(
       finalConsumerMaxStale.withoutRevalidation,
       finalProducerMaxStale.withoutRevalidation,
@@ -235,7 +296,7 @@ export function classify(
   }
 
   if (
-    staleness <=
+    staleness <
     Math.min(
       finalConsumerMaxStale.whileRevalidate,
       finalProducerMaxStale.whileRevalidate,
@@ -245,7 +306,7 @@ export function classify(
   }
 
   if (
-    staleness <=
+    staleness <
     Math.min(finalConsumerMaxStale.ifError, finalProducerMaxStale.ifError)
   ) {
     return EntryClassification.UsableIfError;
