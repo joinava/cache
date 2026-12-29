@@ -385,7 +385,7 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Shutdown
 
-Close things in this order: the producer wrappers, then their `Cache`, then what the store and the producers use, such as a database pool. If one wrapper's producer calls another wrapper, close the calling one first.
+Close things in this order: the producer wrappers, then their `Cache`, then what the store and the producers use, such as a database pool. If one wrapper's producer calls another wrapper, close the calling one first. A producer that calls its own wrapper can fail during `close()`, because the nested call is new and is rejected.
 
 ### Producer wrappers
 
