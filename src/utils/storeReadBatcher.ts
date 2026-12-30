@@ -1,3 +1,4 @@
+import type { PendingPromisesTracker } from "@zingage/scheduling";
 import { AsyncLocalStorage } from "node:async_hooks";
 import DataLoader from "dataloader";
 import { cacheReadBatchChannel } from "../diagnostics.js";
@@ -6,7 +7,6 @@ import type { AnyParams } from "../types/01_Params.js";
 import type { AnyValidators } from "../types/02_Validators.js";
 import type { EntryForId } from "../types/06_Normalization.js";
 import type { Store, StoreGetManyRequest } from "../types/06_Store.js";
-import type { PendingOperations } from "./pendingOperations.js";
 import { raceWithSignal } from "./utils.js";
 
 /** DataLoader options exposed by Cache; result caching is always disabled. */
@@ -36,38 +36,39 @@ export class StoreReadBatcher<
     options: ReadBatchOptions,
     cache: string,
     /** Receives every Store call, so that the cache's `close()` waits for it. */
-    operations: PendingOperations,
+    operations: PendingPromisesTracker,
   ) {
     this.#loader = new DataLoader(
       async (reads) => {
         const live = reads.filter(({ signal }) => !signal?.aborted);
         if (live.length === 0) return reads.map(() => []);
-        using _operation = operations.start();
         // Let a rejection propagate: DataLoader rejects every load in this
         // batch, while per-entry errors reject only their own loads.
-        const results = await observeStoreRead(
-          {
-            cache,
-            operation: "getMany",
-            requestCount: live.length,
-            queueWaitTotalMs: (startedAt) =>
-              live.reduce(
-                (total, read) => total + startedAt - read.enqueuedAt,
-                0,
-              ),
-          },
-          async () => {
-            const results = await store.getMany(
-              live.map(({ request }) => request),
-            );
-            if (results.length !== live.length) {
-              throw new Error(
-                `store.getMany() returned ${results.length} results for ${live.length} requests; it must return one result per request`,
+        const results = await operations.track(
+          observeStoreRead(
+            {
+              cache,
+              operation: "getMany",
+              requestCount: live.length,
+              queueWaitTotalMs: (startedAt) =>
+                live.reduce(
+                  (total, read) => total + startedAt - read.enqueuedAt,
+                  0,
+                ),
+            },
+            async () => {
+              const results = await store.getMany(
+                live.map(({ request }) => request),
               );
-            }
-            return results;
-          },
-          summarizeStoreReadResults,
+              if (results.length !== live.length) {
+                throw new Error(
+                  `store.getMany() returned ${results.length} results for ${live.length} requests; it must return one result per request`,
+                );
+              }
+              return results;
+            },
+            summarizeStoreReadResults,
+          ),
         );
         // Results cover only live reads; DataLoader needs one slot for every
         // original load, including reads aborted before dispatch.

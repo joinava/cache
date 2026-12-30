@@ -4,6 +4,9 @@
 
 ### Breaking changes
 
+- The package needs Node 26 or later. Before, it needed Node 24.3.
+- `@zingage/errors` 2.2.1 or later is a new peer dependency. The new dependency
+  `@zingage/scheduling` needs it.
 - `Cache.close()` waits for every read, write and delete that the cache
   accepted, and then closes the store. Before, it closed the store at once.
   Repeated calls return the same result.

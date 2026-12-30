@@ -11,6 +11,9 @@ importers:
 
   .:
     dependencies:
+      '@zingage/scheduling':
+        specifier: ^2.0.0
+        version: 2.0.0(@zingage/errors@2.2.1)
       dataloader:
         specifier: ^2.2.3
         version: 2.2.3
@@ -57,6 +60,9 @@ importers:
       '@types/pg':
         specifier: ^8.15.4
         version: 8.16.0
+      '@zingage/errors':
+        specifier: ^2.2.1
+        version: 2.2.1
       chai:
         specifier: ^5.2.1
         version: 5.3.3
@@ -389,6 +395,15 @@ packages:
   '@types/pg@8.16.0':
     resolution: {integrity: sha512-RmhMd/wD+CF8Dfo+cVIy3RR5cl8CyfXQ0tGgW6XBL8L4LM/UTEbNXYRbLwU6w+CgrKBNbrQWt4FUtTfaU5jSYQ==}
 
+  '@zingage/errors@2.2.1':
+    resolution: {integrity: sha512-wUl+8V5PHvkbldS65q8o2YHzWzhj7nD+hbqtlZV0juuZBu32LzXZAI30RLQyV76JrU+TTmmQD0ojeclGM2yzGg==}
+
+  '@zingage/scheduling@2.0.0':
+    resolution: {integrity: sha512-5u/5A4COUs5Ipb9rx3jRiG+MkiHfty32CfeOUmVMtLMdz1Fe4ewyXjy5Nn+OAKd1ZC2Vgs1uFP9UVXp+I1N30Q==}
+    engines: {node: '>=26.0.0'}
+    peerDependencies:
+      '@zingage/errors': ^2.2.1
+
   assertion-error@2.0.1:
     resolution: {integrity: sha512-Izi8RQcffqCeNVgFigKli1ssklIbpHnCYc6AknXGYoB6grJqyeby7jv12JUQgmTAnIDnbck1uxksT4dzN3PWBA==}
     engines: {node: '>=12'}
@@ -443,6 +458,9 @@ packages:
 
   es-toolkit@1.43.0:
     resolution: {integrity: sha512-SKCT8AsWvYzBBuUqMk4NPwFlSdqLpJwmy6AP322ERn8W2YLIB6JBXnwMI2Qsh2gfphT3q7EKAxKb23cvFHFwKA==}
+
+  es-toolkit@1.47.1:
+    resolution: {integrity: sha512-5RAqEwf4P4E17p+W75KLOWw/nOvKZzSQpxM32IpI2KZLaVonjTrZ0Ai5ghMaVI9eKC2p8eoQgcBdkEDgzFk6+Q==}
 
   execa@5.1.1:
     resolution: {integrity: sha512-8uSpZZocAZRBAPIEINJj3Lo9HyGitllczc27Eh5YYojjMFMn8yHMDMaUHE2Jqfq05D/wucwI4JGURyXt1vchyg==}
@@ -672,6 +690,9 @@ packages:
   type-party@0.10.1:
     resolution: {integrity: sha512-ohpicEwetF4n56ENTeb/AjDjRIM35ykyqQIadLOVjOJjNNOXxWTX78+1gUIUaQ/fhQEj6AO74gocCgNjG79bTQ==}
 
+  type-party@0.10.2:
+    resolution: {integrity: sha512-N5bas7gv6QqtFsOTMBgh19tXrqM+iwcI8Vpsr0wI0cuuuSjNi2BSrGyx/MiLpGQ4wLz9StAjs9b0c48IBxWoKw==}
+
   typescript@5.9.3:
     resolution: {integrity: sha512-jl1vZzPDinLr9eUt3J/t7V6FgNEw9QjvBPdysz9KfQDD41fQrC2Y4vKQdiaUpFT4bXlb1RHhLpp8wtm6M5TgSw==}
     engines: {node: '>=14.17'}
@@ -697,6 +718,9 @@ packages:
   yocto-queue@1.2.2:
     resolution: {integrity: sha512-4LCcse/U2MHZ63HAJVE+v71o7yOdIe4cZ70Wpf8D/IyjDKYQLV5GD46B+hSTjJsvV5PztjvHoU580EftxjDZFQ==}
     engines: {node: '>=12.20'}
+
+  zod@4.6.7:
+    resolution: {integrity: sha512-g8W2D2kU6a8untc053fX1uVBKzM7yqAxW/3zwk83+6RyF2+SKOuV+c0wBDhUwzV1PaGapmZH+rmcUzPf+3CGwg==}
 
 snapshots:
 
@@ -898,6 +922,23 @@ snapshots:
       pg-protocol: 1.11.0
       pg-types: 2.2.0
 
+  '@zingage/errors@2.2.1':
+    dependencies:
+      es-toolkit: 1.47.1
+      type-fest: 5.4.1
+      type-party: 0.10.2
+      zod: 4.6.7
+
+  '@zingage/scheduling@2.0.0(@zingage/errors@2.2.1)':
+    dependencies:
+      '@zingage/errors': 2.2.1
+      debug: 4.4.3
+      es-toolkit: 1.47.1
+      type-fest: 5.4.1
+      type-party: 0.10.2
+    transitivePeerDependencies:
+      - supports-color
+
   assertion-error@2.0.1: {}
 
   chai@5.3.3:
@@ -940,6 +981,8 @@ snapshots:
       '@noble/hashes': 1.8.0
 
   es-toolkit@1.43.0: {}
+
+  es-toolkit@1.47.1: {}
 
   execa@5.1.1:
     dependencies:
@@ -1148,6 +1191,12 @@ snapshots:
       safe-stable-stringify: 2.5.0
       type-fest: 5.4.1
 
+  type-party@0.10.2:
+    dependencies:
+      safe-stable-stringify: 2.5.0
+      tagged-tag: 1.0.0
+      type-fest: 5.4.1
+
   typescript@5.9.3: {}
 
   undici-types@7.16.0: {}
@@ -1163,3 +1212,5 @@ snapshots:
   xtend@4.0.2: {}
 
   yocto-queue@1.2.2: {}
+
+  zod@4.6.7: {}

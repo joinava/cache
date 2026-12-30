@@ -1,3 +1,4 @@
+import { PendingPromisesTracker } from "@zingage/scheduling";
 import { timeSlicedMap } from "./utils/time-slicing.js";
 import { sumBy } from "es-toolkit";
 import { EventEmitter } from "events";
@@ -46,7 +47,6 @@ import {
   normalizeProducerResultResource,
   normalizeVary,
 } from "./utils/normalization.js";
-import { PendingOperations } from "./utils/pendingOperations.js";
 import * as entryUtils from "./utils/normalizedProducerResultResourceHelpers.js";
 import {
   classifyCacheEntries,
@@ -262,8 +262,8 @@ export default class Cache<
     | undefined;
   #closed = false;
   #closing: Promise<void> | undefined;
-  /** The accepted operations that `close()` waits for before it closes the store. */
-  readonly #operations = new PendingOperations();
+  /** The store calls that `close()` waits for before it closes the store. */
+  readonly #operations = new PendingPromisesTracker();
   readonly #onGetAfterClose: "throw" | "act-empty";
   readonly #onStoreAfterClose: "throw" | "no-op";
   readonly #resourceTypeEntries: ResourceTypesEntries<RT>;
@@ -474,10 +474,6 @@ export default class Cache<
       return { validatable: [] };
     }
 
-    // Covers this method only. An aborted caller leaves before its batched
-    // Store read ends, so the read batcher registers that call itself.
-    using _operation = this.#operations.start();
-
     const now = new Date();
     const normalizedParams = this.normalizeParams(params);
 
@@ -520,27 +516,31 @@ export default class Cache<
             { id, params: normalizedParams },
             options?.signal,
           );
-    const cacheEntries = await storeRead.catch((error: unknown) => {
-      // A read that FAILED is reported on the channel (one message, same as
-      // a successful lookup) before the error propagates, so subscribers can
-      // use the read channel as a total denominator -- see
-      // CACHE_READ_CHANNEL_NAME. An *aborted* read is not a failed read: the
-      // caller cancelled, and aborts already emit nothing here (the
-      // `throwIfAborted` at the top of this method rejects before any
-      // message), so staying silent keeps that consistent instead of
-      // inflating read-failure rates with client cancellations.
-      if (options?.signal?.aborted !== true) {
-        publishCacheRead({
-          durationMs: performance.now() - readStartedAt,
-          cache: this.name,
-          resourceType,
-          resourceId: id,
-          found: "read-failed",
-          error,
-        });
-      }
-      throw error;
-    });
+    // An aborted caller stops waiting before its batched Store call ends, so
+    // the read batcher also tracks that call itself.
+    const cacheEntries = await this.#operations
+      .track(storeRead)
+      .catch((error: unknown) => {
+        // A read that FAILED is reported on the channel (one message, same as
+        // a successful lookup) before the error propagates, so subscribers can
+        // use the read channel as a total denominator -- see
+        // CACHE_READ_CHANNEL_NAME. An *aborted* read is not a failed read: the
+        // caller cancelled, and aborts already emit nothing here (the
+        // `throwIfAborted` at the top of this method rejects before any
+        // message), so staying silent keeps that consistent instead of
+        // inflating read-failure rates with client cancellations.
+        if (options?.signal?.aborted !== true) {
+          publishCacheRead({
+            durationMs: performance.now() - readStartedAt,
+            cache: this.name,
+            resourceType,
+            resourceId: id,
+            found: "read-failed",
+            error,
+          });
+        }
+        throw error;
+      });
 
     const { result, outcome } = this.#processCacheEntries(
       // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
@@ -645,8 +645,6 @@ export default class Cache<
       });
     }
 
-    using _operation = this.#operations.start();
-
     const now = new Date();
 
     // Prepare requests for the store's getMany method
@@ -661,16 +659,19 @@ export default class Cache<
       id: req.id,
       params: this.normalizeParams(req.params),
     }));
-    const cacheEntriesForRequests = await observeStoreRead(
-      {
-        cache: this.name,
-        operation: "getMany",
-        requestCount: requests.length,
-        signal: options?.signal,
-      },
-      async () => await this.#dataStore.getMany(storeRequests, options),
-      summarizeStoreReadResults,
-    )
+    const cacheEntriesForRequests = await this.#operations
+      .track(
+        observeStoreRead(
+          {
+            cache: this.name,
+            operation: "getMany",
+            requestCount: requests.length,
+            signal: options?.signal,
+          },
+          async () => await this.#dataStore.getMany(storeRequests, options),
+          summarizeStoreReadResults,
+        ),
+      )
       .then((results) =>
         results.map((entries) => {
           if (entries instanceof Error) throw entries;
@@ -768,8 +769,6 @@ export default class Cache<
       return [];
     }
 
-    using _operation = this.#operations.start();
-
     const now = new Date();
     const entriesWithTimes = data.map((it) => {
       const entry = normalizeProducerResultResource(
@@ -803,12 +802,14 @@ export default class Cache<
     const retainedResults =
       retained.length === 0
         ? []
-        : await this.#dataStore.store(
-            retained as unknown as readonly StoreEntryInput<
-              StoreSupportedTypes,
-              Validators,
-              Params
-            >[],
+        : await this.#operations.track(
+            this.#dataStore.store(
+              retained as unknown as readonly StoreEntryInput<
+                StoreSupportedTypes,
+                Validators,
+                Params
+              >[],
+            ),
           );
 
     // The store's results array is parallel to `retained` (see Store.store).

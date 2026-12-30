@@ -6,8 +6,9 @@
  * @module
  */
 import { addAbortListener } from "node:events";
+
+import { PendingPromisesTracker } from "@zingage/scheduling";
 import type { ProducerCallOptions } from "../types/05_RequestPairedProducer.js";
-import { PendingOperations } from "./pendingOperations.js";
 import { raceWithSignal } from "./utils.js";
 
 /** The options of a wrapped producer's `close()`. */
@@ -68,7 +69,7 @@ export class ProducerShutdown {
   #cutWorkOff = false;
 
   /** What `close()` waits for. */
-  readonly operations = new PendingOperations();
+  readonly operations = new PendingPromisesTracker();
 
   constructor(cacheName: string) {
     this.#cacheName = cacheName;

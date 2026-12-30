@@ -860,75 +860,76 @@ export function unguardedWrapProducer<
       invocation: CollapsedInvocation,
       req: LooseRequest,
       resourceType: string,
-    ) => {
+    ) =>
       // An invocation can outlive the call that started it: a background
-      // refresh, or a caller that aborted.
-      using _operation = shutdown.operations.start();
-      shutdown.throwIfCutOff();
+      // refresh, or a caller that aborted. It also starts the write, so the
+      // whole of it is tracked.
+      shutdown.operations.run(async () => {
+        shutdown.throwIfCutOff();
 
-      const start = performance.now();
-      let answer: LooseAnswerFor<RT, Validators, Params>;
+        const start = performance.now();
+        let answer: LooseAnswerFor<RT, Validators, Params>;
 
-      const publishProduce = (outcome: "success" | "error") => {
-        // `publish` would discard the message, but not before the argument was
-        // built -- so the test has to be here, not left to the channel. Same
-        // reasoning as the bulk wrapper and `Cache.store`.
-        if (!cacheProduceChannel.hasSubscribers) {
-          return;
+        const publishProduce = (outcome: "success" | "error") => {
+          // `publish` would discard the message, but not before the argument was
+          // built -- so the test has to be here, not left to the channel. Same
+          // reasoning as the bulk wrapper and `Cache.store`.
+          if (!cacheProduceChannel.hasSubscribers) {
+            return;
+          }
+          publishCacheProduce({
+            cache: cache.name,
+            trigger: invocation.trigger,
+            requests: [
+              { resourceType, resourceId: req.id, directives: req.directives },
+            ],
+            collapsedCallerCount: invocation.attachedCallerCount(),
+            outcome,
+            failedRequestCount: outcome === "error" ? 1 : 0,
+            durationMs: performance.now() - start,
+          });
+        };
+
+        try {
+          answer = await shutdown.run((producerOptions) =>
+            callProducerAndLog(req, producerOptions),
+          );
+        } catch (error) {
+          publishProduce("error");
+          throw error;
         }
-        publishCacheProduce({
-          cache: cache.name,
-          trigger: invocation.trigger,
-          requests: [
-            { resourceType, resourceId: req.id, directives: req.directives },
-          ],
-          collapsedCallerCount: invocation.attachedCallerCount(),
-          outcome,
-          failedRequestCount: outcome === "error" ? 1 : 0,
-          durationMs: performance.now() - start,
-        });
-      };
-
-      try {
-        answer = await shutdown.run((producerOptions) =>
-          callProducerAndLog(req, producerOptions),
+        // A failed primary is a failed request, but its supplementals are still
+        // stored below, before its error is thrown.
+        publishProduce(
+          isFailedPrimaryProducerResult(answer) ? "error" : "success",
         );
-      } catch (error) {
-        publishProduce("error");
-        throw error;
-      }
-      // A failed primary is a failed request, but its supplementals are still
-      // stored below, before its error is thrown.
-      publishProduce(
-        isFailedPrimaryProducerResult(answer) ? "error" : "success",
-      );
 
-      logTrace(`attempting to store response.`);
-      // Share one fallback date with the actual write and any later pending
-      // lookup. Lazy normalization must not reset the resource's age.
-      const now = new Date();
-      const resources = (
-        isFailedPrimaryProducerResult(answer)
-          ? answer.supplementalResources
-          : requestPairedProducerResultToResources(answer, req.id)
-      ).map((resource) => ({ ...resource, date: resource.date ?? now }));
-      const stored = shutdown.operations.track(
-        Promise.try(() => cache.store(resources)).then(() => {
-          logTrace(`successfully stored producer's response`);
-        }),
-      );
-      void stored.catch((error: unknown) => {
-        logTrace(`error storing producer's response`, error);
-      });
+        logTrace(`attempting to store response.`);
+        // Share one fallback date with the actual write and any later pending
+        // lookup. Lazy normalization must not reset the resource's age.
+        const now = new Date();
+        const resources = (
+          isFailedPrimaryProducerResult(answer)
+            ? answer.supplementalResources
+            : requestPairedProducerResultToResources(answer, req.id)
+        ).map((resource) => ({ ...resource, date: resource.date ?? now }));
+        const stored = shutdown.operations.track(
+          Promise.try(() => cache.store(resources)).then(() => {
+            logTrace(`successfully stored producer's response`);
+          }),
+        );
+        void stored.catch((error: unknown) => {
+          logTrace(`error storing producer's response`, error);
+        });
 
-      pendingResources.track(resources, stored, now);
+        pendingResources.track(resources, stored, now);
 
-      if (isFailedPrimaryProducerResult(answer)) {
-        // Every attached caller handles this like a thrown producer error.
-        throw answer.error;
-      }
-      return { result: answer, stored };
-    },
+        if (isFailedPrimaryProducerResult(answer)) {
+          // Every attached caller handles this like a thrown producer error.
+          throw answer.error;
+        }
+        return { result: answer, stored };
+      }),
     collapseOverlappingRequestsTime * 1000,
     // The key covers the full request (id, params, directives) but not the
     // resourceType arg, which is derived from the id and so adds nothing.

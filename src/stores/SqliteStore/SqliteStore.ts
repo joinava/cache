@@ -1,3 +1,4 @@
+import { PendingPromisesTracker } from "@zingage/scheduling";
 import { fileURLToPath } from "node:url";
 import { Piscina } from "piscina";
 import type {
@@ -32,7 +33,6 @@ import type {
 } from "../../types/index.js";
 import { restoreInfinityInDirectives } from "../../utils/normalization.js";
 import { birthDate } from "../../utils/normalizedProducerResultResourceHelpers.js";
-import { PendingOperations } from "../../utils/pendingOperations.js";
 import { keepMaxPerGroup } from "../../utils/utils.js";
 import { resultVariantKey } from "../../utils/varyHelpers.js";
 import type {
@@ -85,7 +85,7 @@ export default class SqliteStore<
   #status: "open" | "closing" | "closed" = "open";
   #closePromise: Promise<void> | undefined;
   /** Every worker task, including lazy cleanup. */
-  readonly #operations = new PendingOperations();
+  readonly #operations = new PendingPromisesTracker();
   #lazyCleanupPromise: Promise<void> | undefined;
   #lastLazyCleanupAt = 0;
 
