@@ -1,7 +1,6 @@
 # Changelog
 
-Dates below are npm publication dates (UTC). Versions 5.0.0 and 4.0.0 are
-unreleased.
+Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
 
 ## 5.0.0 — Unreleased
 
@@ -59,9 +58,8 @@ unreleased.
   invocation serves several callers.
 - Remove `Cache.emitter` and its `store` event. Observe Store writes through
   `cacheStoreEntryChannel`.
-- Close producer clients before their shared Cache, then close externally
-  owned dependencies. `close()` drains accepted work without an implicit
-  timeout; applications own their shutdown deadline.
+- Replace the `WrappedProducerLifecycle` type (added in 4.0.0) with
+  `ProducerClientLifecycle`.
 
 ### Features and fixes
 
@@ -137,8 +135,6 @@ unreleased.
   share its invocation (and a whole-call failure) with unrelated callers, and
   its diagnostics can report `autoBatched: true`. No option turns this off.
   See [the README](README.md#potential-issue-a-call-can-take-other-callers-waiting-work).
-- Client and Cache shutdown drain accepted reads, production, background
-  refreshes, and persistence before cleanup.
 
 See the [migration guide](README.md#migrating-from-v3-or-v4),
 [Store implementation guide](docs/implementing-a-store.md), and
@@ -146,7 +142,7 @@ See the [migration guide](README.md#migrating-from-v3-or-v4),
 Storage formats and database schemas are unchanged from 3.9.0. An upgrade from
 3.5.0 or earlier adds the `expires_at` column and its index (see 3.6.0).
 
-## 4.0.0 — Unreleased
+## 4.0.0 — 2026-12-30
 
 ### Breaking changes
 

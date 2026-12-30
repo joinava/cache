@@ -36,6 +36,11 @@ export type ProducerClientLifecycle = {
    * Rejects new calls, and waits for the accepted ones and for everything
    * they started: producer calls, background refreshes, and Store writes. It
    * does not close the Cache, which other clients can share.
+   *
+   * It rejects only if a deadline cut work off. Repeated calls share one
+   * shutdown and one result. So if the signal of any call cuts work off, every
+   * call rejects, including one that passed no signal. Failed producer calls
+   * and failed writes are reported where they always are.
    */
   readonly close: (options?: CloseOptions) => Promise<void>;
   /**

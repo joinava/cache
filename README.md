@@ -499,6 +499,8 @@ Upgrading from 1.6.0, whose single channel reported a `status` string: `hit` →
 
 ### Migrating from v3 or v4
 
+From v3, first make the changes that 4.0.0 needs. The [changelog](CHANGELOG.md) lists them. Then, from either version:
+
 - Rename `@zingage/cache:read-batch` subscriptions to `@zingage/cache:read-store`. Use `CACHE_READ_STORE_CHANNEL_NAME`, `cacheReadStoreChannel`, and `CacheReadStoreMessage`; v5 provides no old-name aliases.
 
 - Replace `batchReads` with `readBatching`. Remove constructor participation flags.
