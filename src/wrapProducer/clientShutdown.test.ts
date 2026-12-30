@@ -1,6 +1,7 @@
 /**
  * @fileoverview `close({ signal })`: what a client's shutdown deadline cuts
- * off, what it leaves alone, and what `close()` reports.
+ * off, what it leaves alone, and what `close()` reports. Also
+ * `[Symbol.asyncDispose]()`, which calls it with a default deadline.
  */
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
@@ -329,4 +330,116 @@ describe("close({ signal }) of a hashed-input client", suiteOptions, () => {
     await rejectsWithDeadline(closing);
     assert.equal(producer.signals.length, 0);
   });
+});
+
+describe("the producer clients' lifecycle", suiteOptions, () => {
+  const wrappers = {
+    single: (
+      { single }: ReturnType<typeof stuckProducer>,
+      options: { disposeTimeoutMs?: number } = {},
+    ) => {
+      const client = wrapProducer({
+        cache: cacheOver(),
+        ...options,
+        produce: single,
+      });
+      return { ...client, get: async (id: string) => client.get({ id }) };
+    },
+    bulk: (
+      { bulk }: ReturnType<typeof stuckProducer>,
+      options: { disposeTimeoutMs?: number } = {},
+    ) => {
+      const client = wrapProducer({
+        cache: cacheOver(),
+        ...options,
+        producerBatching: { maxBatchSize: 1 },
+        produceMany: bulk,
+      });
+      return { ...client, get: async (id: string) => client.get({ id }) };
+    },
+    "hashed-input": (
+      { single }: ReturnType<typeof stuckProducer>,
+      options: { disposeTimeoutMs?: number } = {},
+    ) => {
+      const client = wrapHashedInputProducer({
+        cache: cacheOver(),
+        ...options,
+        hashInput: ({ id }: { id: string }) => id,
+        produce: single,
+      });
+      return { ...client, get: async (id: string) => client.get({ id }) };
+    },
+  };
+
+  for (const [name, wrap] of Object.entries(wrappers)) {
+    it(`aborts the signals of running ${name} producer calls only`, async () => {
+      const finished = stuckProducer();
+      const running = stuckProducer();
+      const first = wrap({
+        ...finished,
+        single: async (request, options) =>
+          (finished.signals.length === 0 ? finished : running).single(
+            request,
+            options,
+          ),
+        bulk: async (requests, options) =>
+          (finished.signals.length === 0 ? finished : running).bulk(
+            requests,
+            options,
+          ),
+      });
+      const done = first.get("a");
+      await finished.started(1);
+      finished.release();
+      await done;
+
+      const read = first.get("b");
+      await running.started(1);
+      const closing = first.close({ signal: AbortSignal.abort(deadline) });
+
+      await Promise.all([read, closing].map(rejectsWithDeadline));
+      assert.equal(running.signals[0]?.reason, deadline);
+      assert.equal(finished.signals[0]?.aborted, false);
+    });
+
+    it(`disposes a ${name} client with the configured deadline`, async () => {
+      const producer = stuckProducer();
+      const client = wrap(producer, { disposeTimeoutMs: 20 });
+      const read = client.get("a");
+      await producer.started(1);
+
+      // `AbortSignal.timeout` does not keep the process alive.
+      const keepAlive = setTimeout(() => {}, 5_000);
+      try {
+        const timeout = { name: "TimeoutError" };
+        await Promise.all([
+          assert.rejects(client[Symbol.asyncDispose](), timeout),
+          assert.rejects(read, timeout),
+        ]);
+      } finally {
+        clearTimeout(keepAlive);
+      }
+    });
+
+    it(`disposes a ${name} client after 20 seconds by default, and never with Infinity`, async (t) => {
+      const timeout = t.mock.method(AbortSignal, "timeout");
+      await wrap(stuckProducer())[Symbol.asyncDispose]();
+      await wrap(stuckProducer(), { disposeTimeoutMs: Infinity })[
+        Symbol.asyncDispose
+      ]();
+      assert.deepEqual(
+        timeout.mock.calls.map((call) => call.arguments),
+        [[20_000]],
+      );
+    });
+
+    it(`rejects a ${name} dispose timeout that a timer cannot hold`, () => {
+      for (const disposeTimeoutMs of [-1, 1.5, NaN, 2 ** 31]) {
+        assert.throws(
+          () => wrap(stuckProducer(), { disposeTimeoutMs }),
+          RangeError,
+        );
+      }
+    });
+  }
 });

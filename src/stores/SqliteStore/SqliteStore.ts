@@ -273,7 +273,7 @@ export default class SqliteStore<
     this.#status = "closed";
 
     if (failures.length > 0) {
-      throw new AggregateError(failures, "SQLite cleanup failed");
+      throw new AggregateError(failures, "SqliteStore failed to close");
     }
   }
 

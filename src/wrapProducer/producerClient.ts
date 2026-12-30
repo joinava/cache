@@ -58,7 +58,10 @@ import {
   type BatchOptions,
   type SharedOutcome,
 } from "@zingage/scheduling";
-import { ClientShutdown, type CloseOptions } from "./clientShutdown.js";
+import {
+  ClientShutdown,
+  type ProducerClientLifecycle,
+} from "./clientShutdown.js";
 import {
   createProducerScheduler,
   type ProducerRequest,
@@ -232,6 +235,16 @@ export type ProducerClientOptions<
    * this: the wrapper then counts waiting work as running.
    */
   maxConcurrentProducerCalls?: number;
+  /**
+   * How long `[Symbol.asyncDispose]()` waits for producers, in milliseconds.
+   * It calls `close({ signal: AbortSignal.timeout(disposeTimeoutMs) })`, so
+   * the calls that still run then are cut off, and the disposal rejects with
+   * a `TimeoutError`. `Infinity` disables the deadline. A direct `close()`
+   * ignores this option.
+   *
+   * The default is 20 seconds.
+   */
+  disposeTimeoutMs?: number;
   /**
    * A custom logger to use (optional).
    */
@@ -444,8 +457,7 @@ export type WrappedProducerClient<
       options?: WrappedReadOptions,
     ): Promise<SlotResults<RT, Validators, Params, Requests, never>>;
   };
-  close: (options?: CloseOptions) => Promise<void>;
-};
+} & ProducerClientLifecycle;
 
 /**
  * Lets an outer wrapper pass its own call start time in the read options, so
@@ -963,7 +975,7 @@ export function createProducerClient<
       );
     return stored;
   };
-  const shutdown = new ClientShutdown();
+  const shutdown = new ClientShutdown(options.disposeTimeoutMs);
 
   // Suppose the caller is requesting a resource, and we're already in the
   // process of requesting that resource from the producer, and our pending
@@ -1068,10 +1080,10 @@ export function createProducerClient<
         // A cutoff ends this at once, also when the producer ignores its
         // signal. That frees the call's slot, so that waiting work reaches the
         // check above, and it keeps a late result out of the Store.
-        answers = await shutdown.run(() =>
+        answers = await shutdown.run((producerOptions) =>
           call(
             items.map((item) => item.input.work.request),
-            shutdown.producerOptions,
+            producerOptions,
           ),
         );
 
@@ -1565,16 +1577,15 @@ export function createProducerClient<
       admit(callOptions, (options, startedAt) =>
         runMany(requests, options, startedAt),
       ),
-    close: (closeOptions?: CloseOptions) =>
-      shutdown.close(closeOptions, async () => {
-        // Accepted calls still join or start work after this point, so only
-        // flush now, and close the scheduler once they finish.
-        scheduler.flush();
-        await calls.drain();
-        await pipelines.drain();
-        await scheduler.close();
-        await writes.drain();
-      }),
+    ...shutdown.lifecycle(async () => {
+      // Accepted calls still join or start work after this point, so only
+      // flush now, and close the scheduler once they finish.
+      scheduler.flush();
+      await calls.drain();
+      await pipelines.drain();
+      await scheduler.close();
+      await writes.drain();
+    }),
   } as WrappedProducerClient<RT, Covered, Validators, Params>;
 }
 

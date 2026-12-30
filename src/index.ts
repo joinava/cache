@@ -71,6 +71,7 @@ export {
   type MaybeOnlyIfCachedCallOptions,
   type OnlyIfCachedCallOptions,
   type OnlyIfCachedOffCallOptions,
+  type ProducerClientLifecycle,
   type WrappedCallOptions,
   type WrappedProducerClient,
   type WrappedReadOptions,

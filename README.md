@@ -518,7 +518,8 @@ Overlapping `store()` and `delete()` calls have no ordering guarantee, including
 
 ## Store shutdown
 
-Close producer clients first. Their `close()` rejects new calls, flushes queues, and drains accepted reads, production, background refreshes, and writes.
+Close producer clients first. If one client's producer calls another client, close the calling one first. A producer that calls its own client can fail during `close()`, because the nested call is new and is rejected.
+Each client's `close()` rejects new calls, flushes queues, and drains accepted reads, production, background refreshes, and writes.
 Accepted reads can still start production while the client drains. Cache close then drains accepted Store operations before invoking Store cleanup.
 SQLite releases its workers after accepted work and its writer checkpoint finish. MemoryStore stops its expiration timer. Postgres waits for its background work (the expiry sweep and the index build) and leaves the externally owned pool open.
 
@@ -540,6 +541,10 @@ When the signal aborts:
 - Requests that wait for a producer fail with the signal's reason. A request whose directives permit a stale entry after a producer error gets that entry.
 - The client drops results that arrive later, so nothing reaches the Store after `close()` settles.
 - `close()` rejects with the signal's reason if it cut any work off. Otherwise it resolves.
+
+**Each producer call has its own signal.** A listener that a producer adds to it is released with the call. The signal no longer reports a cutoff once the call has ended, so it does not reach work that a producer leaves running after it returns.
+
+**`[Symbol.asyncDispose]()` calls `close()` with a default deadline** of 20 seconds, so `await using` and dependency-injection containers cannot wait forever for a producer. Change it with the client option `disposeTimeoutMs`. `Infinity` disables it.
 
 The signal does not limit Store reads and writes. `close()` still waits for those. A producer that ignores its signal can keep running, so its own dependencies are not safe to close until it stops.
 

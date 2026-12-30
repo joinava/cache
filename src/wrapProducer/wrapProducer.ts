@@ -24,7 +24,10 @@ import {
 } from "./wrapBulkProducer.js";
 import { wrapSingleProducer } from "./wrapSingleProducer.js";
 
-export type { CloseOptions } from "./clientShutdown.js";
+export type {
+  CloseOptions,
+  ProducerClientLifecycle,
+} from "./clientShutdown.js";
 export type {
   MaybeOnlyIfCachedCallOptions,
   OnlyIfCached,

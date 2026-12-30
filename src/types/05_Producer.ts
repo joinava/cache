@@ -111,16 +111,17 @@ export type FailedPrimaryProducerResult<
   supplementalResources: ProducerResultResource<Spec, Validators, Params>[];
 };
 
-/** What the client passes to every producer call, after the requests. */
+/** The options of one producer call, which follow the request(s). */
 export type ProducerCallOptions = {
   /**
-   * Aborts when the signal passed to the client's `close()` does, and never
-   * for any other reason. The client then stops waiting for the call and drops
-   * its result, so a producer can pass this signal on (for example, to
-   * `fetch`) to stop work that nobody will use.
+   * Tells the producer to stop: when it aborts, nobody will use the result.
+   * Abort the work then, or pass the signal on to what does the work (for
+   * example, `fetch`). A producer that ignores it is still correct, but its
+   * work continues for nothing.
    *
-   * It never reports that a caller cancelled: several callers can share one
-   * producer call.
+   * Code that calls a producer directly decides when to abort. The clients
+   * abort it only if a `close()` deadline cuts the call off, never because one
+   * of their callers aborted.
    */
   readonly signal: AbortSignal;
 };

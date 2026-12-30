@@ -32,7 +32,10 @@ import type {
   RequestPairedProducerResult,
 } from "../types/index.js";
 import type { ProducerCallOptions } from "../types/05_Producer.js";
-import { ClientShutdown, type CloseOptions } from "./clientShutdown.js";
+import {
+  ClientShutdown,
+  type ProducerClientLifecycle,
+} from "./clientShutdown.js";
 import {
   builtBranches,
   type HashedInputProducer,
@@ -350,8 +353,7 @@ type WrappedHashedInputProducer<
         | Error;
     }>;
   };
-  close: (options?: CloseOptions) => Promise<void>;
-};
+} & ProducerClientLifecycle;
 
 /** Preserve the branch result selected by each original input. */
 type HashedBranchEntry<
@@ -427,8 +429,7 @@ type WrappedHashedBranches<
         | Error;
     }>;
   };
-  close: (options?: CloseOptions) => Promise<void>;
-};
+} & ProducerClientLifecycle;
 
 /**
  * Thrown when a branch's `hashInput` minted an id that classifies to exactly
@@ -841,7 +842,7 @@ export function wrapHashedInputProducer(
 
   const calls = new PendingPromisesTracker();
   const admissions = new PendingPromisesTracker();
-  const shutdown = new ClientShutdown();
+  const shutdown = new ClientShutdown(options.disposeTimeoutMs);
 
   const run = async (
     inputs: readonly never[],
@@ -928,24 +929,22 @@ export function wrapHashedInputProducer(
   return {
     get: getFromGetMany(getMany),
     getMany,
-    close: (closeOptions?: CloseOptions) =>
-      shutdown.close(closeOptions, async () => {
-        // Hashing runs user code, so a cutoff ends the wait for it too.
-        const drainHashing = () =>
-          shutdown.settledOrCutOff(hashingTasks.drain());
+    ...shutdown.lifecycle(async () => {
+      // Hashing runs user code, so a cutoff ends the wait for it too.
+      const drainHashing = () => shutdown.settledOrCutOff(hashingTasks.drain());
 
-        // Finish hashing and admission before closing the underlying producer
-        // client. A cutoff makes both finish at once.
-        await admissions.drain();
-        await drainHashing();
-        const [closed] = await Promise.allSettled([
-          wrapped.close({ signal: shutdown.signal }),
-        ]);
-        await drainHashing();
-        await calls.drain();
-        // The underlying client rejects when the cutoff ended its work.
-        if (closed.status === "rejected") throw closed.reason;
-      }),
+      // Finish hashing and admission before closing the underlying producer
+      // client. A cutoff makes both finish at once.
+      await admissions.drain();
+      await drainHashing();
+      const [closed] = await Promise.allSettled([
+        wrapped.close({ signal: shutdown.signal }),
+      ]);
+      await drainHashing();
+      await calls.drain();
+      // The underlying client rejects when the cutoff ended its work.
+      if (closed.status === "rejected") throw closed.reason;
+    }),
   };
 }
 

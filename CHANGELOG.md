@@ -1,15 +1,12 @@
 # Changelog
 
-Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
+Dates below are npm publication dates (UTC). Versions 5.0.0 and 4.0.0 are
+unreleased.
 
 ## 5.0.0 — Unreleased
 
 ### Breaking changes
 
-- The package needs Node.js 26 or later (before: 24.3 or later), because
-  `@zingage/scheduling` 2.0.0 needs it.
-- `@zingage/errors` 2.2.1 or later (below 3) is a required peer dependency,
-  because `@zingage/scheduling` needs the app's one copy of it.
 - An option that `@zingage/scheduling` rejects, such as `maxBatchSize: 0` or
   `maxConcurrentProducerCalls: 1.5`, throws its `SCHEDULING_INVALID_ARGUMENT`
   error. To read the errors of `@zingage/scheduling` by type, add
@@ -36,8 +33,6 @@ Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
   `getMany`. A cache read failure under `getMany` fills only the slots of the
   failed requests with the Error. Before, the bulk wrapper rejected the whole
   call. These requests publish a `cache-read-error` fetch message.
-- `PostgresStore` has `close()`. It waits for the expiry sweep and the index
-  build, and leaves the pool open.
 - Replace `batchReads` with `readBatching`, which configures automatic
   accumulation for `Cache.get`.
 - `wrapProducer` and `wrapHashedInputProducer` return clients with `get`,
@@ -45,6 +40,8 @@ Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
   top-level capability, `produce` or `produceMany`, in the options object.
   Replace `wrapBulkProducer` and `wrapBulkHashedInputProducer` with these
   factories; move typed hashed-input descriptors into the capability field.
+  The clients keep `close({ signal })`, `[Symbol.asyncDispose]()` and
+  `disposeTimeoutMs` from 4.0.0.
 - Rename the `@zingage/cache:read-batch` diagnostics channel to
   `@zingage/cache:read-store`, with exports `CACHE_READ_STORE_CHANNEL_NAME`,
   `cacheReadStoreChannel`, and `CacheReadStoreMessage`. No aliases are provided.
@@ -63,21 +60,11 @@ Dates below are npm publication dates (UTC). Version 5.0.0 is unreleased.
 - Remove `Cache.emitter` and its `store` event. Observe Store writes through
   `cacheStoreEntryChannel`.
 - Close producer clients before their shared Cache, then close externally
-  owned dependencies. Shutdown drains accepted work without an implicit
+  owned dependencies. `close()` drains accepted work without an implicit
   timeout; applications own their shutdown deadline.
-- Producers receive a second argument, `{ signal }` (`ProducerCallOptions`).
-  Check a producer function that already has an optional second parameter,
-  and a test that compares all of a mock producer's arguments, because both now
-  receive this object. The signal aborts only when the signal
-  passed to `close()` does. A call to a producer that `producerByIdType` or
-  `bulkProducerByIdType` built must pass this argument too.
 
 ### Features and fixes
 
-- `close({ signal })` on the producer clients limits the wait for producers.
-  When the signal aborts, waiting producer calls never start, running calls are
-  cut off, their late results are dropped, and `close()` rejects with the
-  signal's reason. `close()` still waits for Store reads and writes.
 - Use the public `@zingage/scheduling` package for cooperative processing and
   stable sorting. The default processing budget is now 4 ms instead of 8 ms.
 
@@ -158,6 +145,49 @@ See the [migration guide](README.md#migrating-from-v3-or-v4),
 [v5 design](docs/plans/2026-11-06-cache-v5-api.md) for details.
 Storage formats and database schemas are unchanged from 3.9.0. An upgrade from
 3.5.0 or earlier adds the `expires_at` column and its index (see 3.6.0).
+
+## 4.0.0 — Unreleased
+
+### Breaking changes
+
+- The package needs Node 26 or later. Before, it needed Node 24.3.
+- `@zingage/errors` 2.2.1 or later is a new peer dependency. The new dependency
+  `@zingage/scheduling` needs it.
+- `Cache.close()` waits for every read, write and delete that the cache
+  accepted, and then closes the store. Before, it closed the store at once.
+  Repeated calls return the same result.
+- `Cache.close()` and `SqliteStore.close()` take no timeout, and
+  `[Symbol.asyncDispose]()` no longer adds one of 60 seconds. To bound a
+  shutdown, race the returned promise against your own deadline.
+- A `Store` must have `close()`. `[Symbol.asyncDispose]` is optional, and a
+  `Cache` no longer calls it. Add `close()` to a custom store that only has
+  `[Symbol.asyncDispose]`.
+- Producers receive a second argument, `{ signal }` (`ProducerCallOptions`).
+  Check a producer function that already has an optional second parameter, and
+  a test that compares all of a mock producer's arguments, because both now
+  receive this object. A direct call to a producer that `producerByIdType` or
+  `bulkProducerByIdType` built must pass this argument too.
+- The type of a wrapped producer has `close` and `[Symbol.asyncDispose]`. A
+  plain function, such as a test double, no longer satisfies it.
+- A container that disposes values with `[Symbol.asyncDispose]` now closes the
+  wrapped producers it holds. Calls to a closed wrapper reject.
+
+### Features and fixes
+
+- The functions that the four producer wrappers return have `close()`. It
+  rejects new calls, and waits for the accepted ones and for their producer
+  calls, background refreshes and cache writes. Close them before their cache.
+- `close({ signal })` limits the wait for producers. When the signal aborts,
+  waiting producer calls never start, running calls are cut off, their late
+  results are dropped, and `close()` rejects with the signal's reason. It still
+  waits for cache reads and writes.
+- The functions also have `[Symbol.asyncDispose]()`, which calls `close()` with
+  a signal that aborts after `disposeTimeoutMs`. This new wrapper option
+  defaults to 20 seconds, and `Infinity` disables the deadline.
+- `PostgresStore` has `close()`. It waits for the expiry sweep and the index
+  build, and leaves the pool open.
+- `SqliteStore.close()` waits for all accepted work. Before, it abandoned the
+  tasks that still ran after 30 seconds.
 
 ## 3.9.0 — 2026-12-22
 

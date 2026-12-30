@@ -92,7 +92,7 @@ describe("Cache", { concurrency: true }, () => {
       "Waiting for any redis cleanup tasks to finish before closing Redis connection...",
     );
 
-    await Promise.all([memoryStore[Symbol.asyncDispose](), postgresCleanup()]);
+    await Promise.all([memoryStore.close(), postgresCleanup()]);
   });
 
   /**
