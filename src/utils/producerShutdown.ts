@@ -39,9 +39,10 @@ export type WrappedProducerLifecycle = {
    * they started: producer calls, background refreshes, and store writes. It
    * does not close the cache, which other wrappers can share.
    *
-   * It rejects only if its signal cut work off. Failed producer calls and
-   * failed writes are reported where they always are. Repeated calls return
-   * the result of the first one.
+   * It rejects only if a deadline cut work off. Repeated calls share one
+   * shutdown and one result. So if the signal of any call cuts work off, every
+   * call rejects, including one that passed no signal. Failed producer calls
+   * and failed writes are reported where they always are.
    */
   readonly close: (options?: CloseOptions) => Promise<void>;
   /**
