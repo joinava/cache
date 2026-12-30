@@ -96,17 +96,21 @@ describe("wrapProducer", () => {
   it("should call the fetcher at first", async () => {
     await sut({ id: "myUrl" });
     expect(fetcher.mock.callCount()).to.eq(1);
-    expect(fetcher.mock.calls[0]?.arguments).to.deep.eq([
-      { id: "myUrl", params: {}, directives: {} },
-    ]);
+    expect(fetcher.mock.calls[0]?.arguments[0]).to.deep.eq({
+      id: "myUrl",
+      params: {},
+      directives: {},
+    });
   });
 
   it("should add supplemental resources to the cache", async () => {
     await sut({ id: "myUrl" });
     expect(fetcher.mock.callCount()).to.eq(1);
-    expect(fetcher.mock.calls[0]?.arguments).to.deep.eq([
-      { id: "myUrl", params: {}, directives: {} },
-    ]);
+    expect(fetcher.mock.calls[0]?.arguments[0]).to.deep.eq({
+      id: "myUrl",
+      params: {},
+      directives: {},
+    });
 
     const res = await sut({ id: "s", params: { dummy: true } });
     expect(fetcher.mock.callCount()).to.eq(1);
@@ -1052,6 +1056,7 @@ describe("wrapProducer", () => {
       // The producer has no vary parameters, so only Cache.get normalizes
       // this request. An eager overlay lookup would normalize it again.
       assert.equal(normalize.mock.callCount() - before, 1);
+      store.releaseAll();
       await cache.close();
     });
 
@@ -1061,7 +1066,8 @@ describe("wrapProducer", () => {
         producer,
       );
       await wrapped({ id: "x" });
-      await gatedCache.close();
+      // Not awaited: close() waits for the write, which afterEach releases.
+      void gatedCache.close();
       await assert.rejects(wrapped({ id: "x" }), /closed/);
       assert.equal(producer.mock.callCount(), 1);
     });
@@ -1448,6 +1454,7 @@ describe("wrapProducer", () => {
           assert.equal((await call).content, "produced-again");
           assert.equal(produce.mock.callCount(), 2);
         }
+        store.releaseAll();
         await cache.close();
       });
     }

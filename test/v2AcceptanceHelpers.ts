@@ -43,6 +43,9 @@ export const ACCEPT_ANY_REGISTRY = {
  */
 export const freshFor100 = { freshUntilAge: 100 };
 
+/** What a wrapper passes to a producer, for tests that call one directly. */
+export const producerOptions = { signal: new AbortController().signal };
+
 /**
  * Asserts its type argument is `true` at COMPILE time; the runtime body is
  * empty. `expectType<IsEqual<A, B>>()` (type-fest's `IsEqual`, which is the

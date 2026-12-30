@@ -164,7 +164,7 @@ await Promise.all(visitIds.map((id) => getVisit({ id })));
 - **One `getMany` call takes at most 50 requests by default.** Set `maxBatchSize` to change this limit. Larger batches split into independent calls.
 - **Aborts stay per request.** The shared `getMany` call runs without a signal. A request whose signal aborts, while it waits or while its batch's query runs, rejects at once with the signal's reason and publishes no `read` message.
 - **A store failure is shared.** When a `getMany` call fails, every request in it rejects with the error, and each publishes its own `read-failed` message. The cause can be one request's input. For example, Postgres rejects a statement that binds an id with U+0000, so that id fails every request in its `getMany` call, including other callers' requests.
-- **`close()` starts the queued reads before it closes the store.** It does not wait for them to settle, as it does not wait for unbatched reads. The store's own close handles reads in flight.
+- **`close()` starts the queued reads at once.** It does not wait for their schedule. It then waits for every accepted read before it closes the store.
 - **The query runs in the first caller's async context.** The default scheduler captures the async context (for example, `AsyncLocalStorage` stores and the active tracing span) of the `get()` that opened the batch; a custom scheduler controls the dispatch context. So the query's span appears in that caller's trace only.
 - **The store answers with `getMany`.** Postgres uses the same SQL vary predicate for single and bulk reads, including null-as-absence. Empty stored `vary` matches every request and takes an equality fast path that skips scanning vary fields; null-only vary objects still use the general predicate. Both reject params that JSONB cannot represent, such as strings containing U+0000 or lone surrogates. One invalid request can fail other requests in the batch.
 
@@ -293,7 +293,7 @@ The package provides **four** functions for wrapping producers with a cache. The
 
   **Reuse while writes are pending.** Producer results return before cache writes finish. Identical overlapping calls can share production within `collapseOverlappingRequestsTime`. Single and hashed-single wrappers also reuse eligible pending entries, including supplemental resources. Pending entries follow normal freshness policies and leave the overlay when their write settles, on success or failure. The overlay models a store that retains all eligible pending entries, including duplicate `(id, vary)` slots. Backing stores may retain fewer entries through capacity limits, eviction, or per-slot deduplication, so a pending lookup need not equal a lookup after persistence. The overlay is local to one wrapper instance and process; bulk wrappers do not yet use it.
 
-  **Observe persistence with `onStore`.** Await the promise passed to the hook when subsequent work requires persistence. A pending-overlay hit exposes the selected entry's original write, including for supplemental resources and stale fallbacks. Returning stale data excludes the background refresh write; returning a foreground refresh observes its write. Shutdown guarantees differ by store: SQLite drains its writer, while MemoryStore and PostgresStore do not drain outstanding writes. Postgres callers own the database connection and must await persistence before closing it.
+  **Observe persistence with `onStore`.** Await the promise passed to the hook when subsequent work requires persistence. A pending-overlay hit exposes the selected entry's original write, including for supplemental resources and stale fallbacks. Returning stale data excludes the background refresh write; returning a foreground refresh observes its write. The wrapper's `close()` waits for these writes too (see [Shutdown](#shutdown)).
 
 - [`wrapBulkProducer.ts`](./src/utils/wrapBulkProducer.ts) — **`wrapBulkProducer`**: the same idea for producers that resolve many requests at once. It looks each request up in the cache and calls the underlying producer only for the ones that missed (or need background revalidation).
 
@@ -305,7 +305,7 @@ The package provides **four** functions for wrapping producers with a cache. The
 
   Like the two "compute" wrappers below, both take **one options bag** followed by the producer: the cache is the bag's required `cache` field (`wrapProducer({ cache, ...options }, producer)`), not a separate positional argument, so all four wrappers are called the same way and no call site has to pass `undefined` in the middle to reach the producer.
 
-  Upgrading from 1.6.0: the wrapped function returned by either wrapper is now a **plain function**. 1.6.0 attached the `Cache` instance to it as a `cache` property ("for convenience, e.g. in closing it"); 2.0 does not, since the cache is a field of the options bag the caller already holds. Hold on to that instance yourself if you were reaching for `wrapped.cache` (e.g. `wrapped.cache.close()` → `cache.close()`).
+  Upgrading from 1.6.0: the wrapped function returned by either wrapper no longer has a `cache` property. 1.6.0 attached the `Cache` instance to it ("for convenience, e.g. in closing it"); 2.0 does not, since the cache is a field of the options bag the caller already holds. Hold on to that instance yourself if you were reaching for `wrapped.cache` (e.g. `wrapped.cache.close()` → `cache.close()`).
 
 - [`wrapHashedInputProducer.ts`](./src/utils/wrapHashedInputProducer.ts) — **`wrapHashedInputProducer`** and **`wrapBulkHashedInputProducer`**: the "compute" counterparts to the two above, for when the cached value is not an entity looked up by id but an expensive-to-compute **function of some input** — value = `f(input)`, reused whenever the same input recurs (e.g. an LLM extraction over a chunk of text). Here a hash of the input is the natural cache key, but the producer wants the original, un-hashed input to do the work.
 
@@ -383,9 +383,52 @@ Upgrading from 1.6.0, whose single channel reported a `status` string: `hit` →
 
 Overlapping `store()` and `delete()` calls have no ordering guarantee, including calls on the same cache or store instance. Await a mutation before starting the next mutation when their order matters. MemoryStore writes also require awaiting completion before a caller can rely on their visibility. A completed delete does not prevent an in-flight producer from storing its result later. Cross-request invalidation needs a separate version or generation protocol; these APIs do not provide one.
 
-## Store shutdown
+## Shutdown
 
-MemoryStore close only stops periodic expiration cleanup; pending operations continue. PostgresStore disposal waits for its background work (the expiry sweep and the index build), and leaves other operations and connection-pool shutdown to the caller. SqliteStore close drains accepted worker tasks unless shutdown fails or times out. Await operation promises when their completion or errors matter. Finish Postgres operations before shutting down the supplied pool. See [store shutdown details](docs/implementing-a-store.md#store-shutdown), including timeout behavior and `Cache.close()`.
+Close things in this order: the producer wrappers, then their `Cache`, then what the store and the producers use, such as a database pool. If one wrapper's producer calls another wrapper, close the calling one first. A producer that calls its own wrapper can fail during `close()`, because the nested call is new and is rejected.
+
+### Producer wrappers
+
+The function that each of the four wrappers returns has `close()` and `[Symbol.asyncDispose]()`. `close()` rejects new calls. It then waits for the accepted calls and for everything they started: producer calls, background refreshes, and cache writes. It does not close the cache, because other wrappers can share it.
+
+**Set a deadline for producers with `close({ signal })`.** Without a signal, `close()` waits for producers for as long as they take:
+
+```ts
+const getVisit = wrapProducer({ cache }, async ({ id }, { signal }) =>
+  loadVisit(id, { signal }),
+);
+
+try {
+  await getVisit.close({ signal: AbortSignal.timeout(10_000) });
+} catch (error) {
+  // Some producer work was cut off.
+}
+await cache.close();
+```
+
+When the signal aborts:
+
+- Producer calls that have not started never start.
+- The wrapper stops waiting for running calls, also for a producer that ignores its signal. Each producer gets `{ signal }` as its second argument, which aborts now. Pass it on, for example to `fetch`, to stop the work itself. It aborts for no other reason: one caller's abort never reaches the producer.
+- Calls that wait for a producer fail with the signal's reason, as after any other producer error. So the single wrappers serve a stale entry that is usable if error, and the bulk wrappers reject the whole call.
+- Results that arrive later are dropped, so nothing reaches the cache after `close()` settles.
+- `close()` rejects with the signal's reason if it cut any work off. Otherwise it resolves.
+
+**Each producer call has its own signal.** A listener that a producer adds to it is released with the call. The signal no longer reports a cutoff once the call has ended, so it does not reach work that a producer leaves running after it returns.
+
+The signal does not limit cache reads and writes: `close()` still waits for those. A producer that ignores its signal can keep running, so what it uses is not safe to close until it stops.
+
+**`[Symbol.asyncDispose]()` calls `close()` with a default deadline** of 20 seconds, so `await using` and dependency-injection containers cannot wait forever for a producer. Change it with the wrapper option `disposeTimeoutMs`. `Infinity` disables it.
+
+`close()` never rejects because a producer call or a write failed. Those failures stay with their callers and with `onStore`.
+
+### Cache and stores
+
+`Cache.close()` rejects new operations, waits for every read, write and delete that it accepted, and then closes the store. Later reads and writes follow `onGetAfterClose` and `onStoreAfterClose`. It has no timeout, and repeated calls return the same result. It rejects only if the store's own `close()` does: a failed operation rejects for its own caller.
+
+Two caches over one store share its shutdown: the first `close()` closes the store for both. `SqliteStore` then rejects the other cache's operations. So close such caches together, once nothing uses either of them.
+
+MemoryStore stops its expiration timer. PostgresStore waits for its background work (the expiry sweep and the index build) and leaves the pool open, because the caller owns it. SqliteStore waits for its accepted worker tasks, checkpoints the database, and ends its workers. See [store shutdown details](docs/implementing-a-store.md#store-shutdown).
 
 ### Read timing and batching
 

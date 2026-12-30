@@ -41,14 +41,14 @@ const sweepOnEveryCall = { expirySweep: { intervalSeconds: 0 } };
 /**
  * Starts a sweep through a public call and waits for it. `getMany([])`
  * reads nothing, so the sweep is the only statement it can cause.
- * `[Symbol.asyncDispose]` waits for background work and keeps the store usable.
+ * `close()` waits for background work and keeps the store usable.
  */
 async function sweepNow(store: {
   getMany: (requests: readonly []) => Promise<unknown>;
-  [Symbol.asyncDispose]: () => Promise<void>;
+  close: () => Promise<void>;
 }) {
   await store.getMany([]);
-  await store[Symbol.asyncDispose]();
+  await store.close();
 }
 
 function makeEntry(
@@ -168,7 +168,7 @@ function expiryFixture() {
     },
     async cleanup() {
       delete hooks.beforeQuery;
-      await Promise.all(stores.map((store) => store[Symbol.asyncDispose]()));
+      await Promise.all(stores.map((store) => store.close()));
       await pool.query(`drop schema if exists "${schemaName}" cascade`);
       await pool.end();
     },
@@ -194,7 +194,7 @@ describe(
         assert.deepEqual(await store.getMany([{ id: "a", params: noParams }]), [
           [],
         ]);
-        await store[Symbol.asyncDispose]();
+        await store.close();
         // `expirySweep: false` starts no sweep, so the row is still there.
         assert.equal(await fixture.rowCount("a"), 1);
         assert.equal(fixture.sweepCount(), 0);
@@ -218,7 +218,7 @@ describe(
           { entry: makeEntry("forever"), maxStoreForSeconds: Infinity },
         ]);
         // Wait for the sweep that the store call started, then for expiry.
-        await store[Symbol.asyncDispose]();
+        await store.close();
         await sleep(500);
 
         await sweepNow(store);
@@ -242,7 +242,7 @@ describe(
             maxStoreForSeconds: 0.125,
           })),
         );
-        await store[Symbol.asyncDispose]();
+        await store.close();
         await sleep(500);
 
         const before = fixture.sweepCount();
@@ -277,7 +277,7 @@ describe(
             maxStoreForSeconds: 0.125,
           })),
         );
-        await Promise.all([first, second].map((store) => store[Symbol.asyncDispose]()));
+        await Promise.all([first, second].map((store) => store.close()));
         await sleep(500);
 
         // Another transaction locks one expired row. SKIP LOCKED means the
@@ -321,13 +321,13 @@ describe(
         await store.store([
           { entry: makeEntry("b"), maxStoreForSeconds: 60 },
         ]);
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(fixture.sweepCount(), 1);
 
         // Each instance has its own throttle.
         const other = fixture.createStore({ expirySweep: { intervalSeconds: 60 } });
         await other.getMany([]);
-        await other[Symbol.asyncDispose]();
+        await other.close();
         assert.equal(fixture.sweepCount(), 2);
       } finally {
         await fixture.cleanup();
@@ -341,13 +341,13 @@ describe(
         await store.store([
           { entry: makeEntry("a"), maxStoreForSeconds: 0.125 },
         ]);
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(fixture.sweepCount(), 1);
         assert.equal(await fixture.rowCount("a"), 1);
 
         await sleep(500);
         await store.get("a", noParams);
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(fixture.sweepCount(), 2);
         assert.equal(await fixture.rowCount("a"), 0);
       } finally {
@@ -377,7 +377,7 @@ describe(
         assert.equal((await store.get("a", noParams)).length, 1);
 
         release.resolve();
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(fixture.sweepCount(), 1);
       } finally {
         await fixture.cleanup();
@@ -394,7 +394,7 @@ describe(
         };
 
         assert.deepEqual(await store.get("a", noParams), []);
-        await store[Symbol.asyncDispose]();
+        await store.close();
 
         assert.deepEqual(
           fixture.logs.filter(({ level }) => level === "error"),
@@ -487,7 +487,7 @@ describe(
         assert.deepEqual(rows, [{ expires_at: null }]);
 
         // Disposal waits for the background index build.
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(await fixture.expiresAtIndexIsValid(), true);
         assert.ok(
           fixture.queries.some((text) =>
@@ -504,7 +504,7 @@ describe(
         const before = fixture.queries.length;
         const second = fixture.createStore();
         assert.equal((await second.get("old", noParams)).length, 1);
-        await second[Symbol.asyncDispose]();
+        await second.close();
         assert.equal(
           fixture.queries
             .slice(before)
@@ -542,7 +542,7 @@ describe(
       try {
         const first = fixture.createStore();
         await first.get("a", noParams);
-        await first[Symbol.asyncDispose]();
+        await first.close();
         // Mark the index invalid, as a failed CONCURRENTLY build leaves it.
         await fixture.pool.query(
           `update pg_index set indisvalid = false where indexrelid = to_regclass($1)`,
@@ -552,7 +552,7 @@ describe(
 
         const second = fixture.createStore();
         await second.get("a", noParams);
-        await second[Symbol.asyncDispose]();
+        await second.close();
         assert.equal(await fixture.expiresAtIndexIsValid(), true);
         assert.ok(
           fixture.queries.some((text) => /drop index concurrently/i.test(text)),
@@ -572,7 +572,7 @@ describe(
           stores.map((store) => store.get("old", noParams)),
         );
         assert.ok(reads.every((entries) => entries.length === 1));
-        await Promise.all(stores.map((store) => store[Symbol.asyncDispose]()));
+        await Promise.all(stores.map((store) => store.close()));
 
         assert.equal(await fixture.expiresAtIndexIsValid(), true);
         assert.equal(
@@ -595,7 +595,7 @@ describe(
       try {
         await createOldTable(fixture);
         const store = fixture.createStore();
-        await store[Symbol.asyncDispose]();
+        await store.close();
         assert.equal(await fixture.expiresAtIndexIsValid(), true);
       } finally {
         await fixture.cleanup();

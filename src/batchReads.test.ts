@@ -372,18 +372,33 @@ describe("Cache with batchReads", suiteOptions, () => {
     assert.equal(b?.usable, undefined);
   });
 
-  it("settles close(timeout) even when a batch's query never settles", async () => {
-    // The query never settles. close() must still reach the store's close,
-    // as it does for an unbatched read in flight.
+  it("waits for a batch's query even when its caller aborted", async () => {
+    const gate = Promise.withResolvers<void>();
+    const events: string[] = [];
     const { store, getManyRequestCounts } = spiedStore({
-      beforeGetMany: async () => new Promise<void>(() => {}),
+      beforeGetMany: async () => {
+        await gate.promise;
+        events.push("query settled");
+      },
+    });
+    mock.method(store, "close", async () => {
+      events.push("store closed");
     });
     const cache = batchedCacheOver(store);
+    const controller = new AbortController();
 
-    void cache.get(lookup("a"));
-    await cache.close(100);
+    const read = cache.get(lookup("a"), { signal: controller.signal });
+    await waitUntil(() => getManyRequestCounts().length === 1, "query started");
+    controller.abort();
+    await assert.rejects(read, { name: "AbortError" });
 
-    assert.deepEqual(getManyRequestCounts(), [1]);
+    const closing = cache.close();
+    await nextTurn();
+    assert.deepEqual(events, []);
+
+    gate.resolve();
+    await closing;
+    assert.deepEqual(events, ["query settled", "store closed"]);
   });
 
   it("rejects a get that arrives after close() starts", async () => {

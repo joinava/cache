@@ -121,4 +121,8 @@ export {
 } from "./utils/varyHelpers.js";
 export type { VariantKey, VaryKeys } from "./utils/varyHelpers.js";
 
+export type {
+  CloseOptions,
+  WrappedProducerLifecycle,
+} from "./utils/producerShutdown.js";
 export type { OnlyIfCached, OnStore } from "./utils/wrapProducer.js";

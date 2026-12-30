@@ -17,6 +17,7 @@ import type {
   ResourceTypes,
   SpecOf,
   PartialReadonlyConsumerRequest,
+  ProducerCallOptions,
 } from "../types/index.js";
 import {
   collapsedInvocationTaskCreator,
@@ -24,6 +25,10 @@ import {
 } from "./collapsedTaskCreator.js";
 import { servedEntryAttribution } from "./cacheHelpers.js";
 import { normalizeVary } from "./normalization.js";
+import {
+  ProducerShutdown,
+  type WrappedProducerLifecycle,
+} from "./producerShutdown.js";
 import {
   completeRequest,
   isFailedPrimaryProducerResult,
@@ -85,6 +90,7 @@ export type LooseBulkProducer<
   ErrorType extends Error,
 > = (
   reqs: readonly LooseRequestFor<RT, Params>[],
+  options: ProducerCallOptions,
 ) => Promise<(LooseAnswerFor<RT, Validators, Params, ErrorType> | ErrorType)[]>;
 
 /**
@@ -162,7 +168,7 @@ type WrappedBulkProducerFn<
     reqs: Reqs,
     options?: ProducerAllowedCallOptions,
   ): Promise<BulkResults<RT, Validators, Params, ErrorType, Reqs, never>>;
-};
+} & WrappedProducerLifecycle;
 
 /**
  * Fundamentally, this function takes a bulk producer that returns values for
@@ -220,16 +226,21 @@ type WrappedBulkProducerFn<
  *   the cache read completes, the function throws without contacting any
  *   producer for the non-bypass requests.
  *
- * - Once a producer must be called (for misses and bypass requests), no signal
- *   reaches the producer (because those calls may be shared with other callers
- *   via request collapsing) -- bulk producers take no `options` parameter at
- *   all, for the reason given in the `wrapProducer` JSDoc. The caller's wait is
+ * - Once a producer must be called (for misses and bypass requests), the
+ *   caller's signal does not reach the producer (because those calls may be
+ *   shared with other callers via request collapsing). The caller's wait is
  *   raced against the signal so they can bail out early, and the producers'
  *   results are always stored.
  *
  * - **Background refresh** (stale-while-revalidate): these calls are
  *   fire-and-forget and never receive a signal, since the caller has already
  *   been given a (stale) result.
+ *
+ * ## Shutdown
+ *
+ * `close()` and `[Symbol.asyncDispose]()` work as in {@link wrapProducer}. A
+ * cutoff fails a call as a rejected bulk producer does: the whole call rejects,
+ * without a fallback to stale entries.
  *
  * @param options - The cache to wrap, plus the wrapping behaviour; see
  *   {@link WrapProducerOptions}. `options.cache` is where values returned by
@@ -253,6 +264,35 @@ export function wrapBulkProducer<
   options: WrapProducerOptions<RT, Validators, Params>,
   producer: CoveringBulkProducer<RT, Covered, Validators, Params, ErrorType>,
 ): WrappedBulkProducerFn<RT, Covered, Validators, Params, ErrorType> {
+  const shutdown = new ProducerShutdown(options.cache.name);
+  // SAFETY: the runtime function is id-erased internally (see LooseProducer
+  // in wrapProducer.ts), but every path upholds the per-id contract the
+  // signature promises: cache reads narrow by id, and each producer's
+  // request-paired results are stamped with their own requests' ids.
+  return shutdown.guard(
+    unguardedWrapBulkProducer(options, producer, shutdown),
+    options.disposeTimeoutMs,
+  ) as unknown as WrappedBulkProducerFn<
+    RT,
+    Covered,
+    Validators,
+    Params,
+    ErrorType
+  >;
+}
+
+/** The bulk counterpart of `unguardedWrapProducer`; see it. */
+export function unguardedWrapBulkProducer<
+  RT extends ResourceTypes,
+  Covered extends ResourceTypeName<RT>,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+  ErrorType extends Error,
+>(
+  options: WrapProducerOptions<RT, Validators, Params>,
+  producer: CoveringBulkProducer<RT, Covered, Validators, Params, ErrorType>,
+  shutdown: ProducerShutdown,
+) {
   const {
     cache,
     collapseOverlappingRequestsTime = 3,
@@ -274,11 +314,12 @@ export function wrapBulkProducer<
 
   const callProducerAndLog = async (
     reqs: readonly CoveredRequest[],
+    producerOptions: ProducerCallOptions,
   ): Promise<(LooseAnswer | ErrorType)[]> => {
     logTrace("contacting bulk producer", { reqs });
     let responses: (LooseAnswer | ErrorType)[];
     try {
-      responses = await producer(reqs);
+      responses = await producer(reqs, producerOptions);
     } catch (error: unknown) {
       // A by-id-type producer routes ids itself and may throw a special
       // UnroutableIdError if the id can't be classified to a covered type.
@@ -290,10 +331,10 @@ export function wrapBulkProducer<
     return responses;
   };
 
-  // One collapsed invocation per request batch. No signal reaches the producer
-  // -- the invocation may be shared with callers who haven't aborted, so there
-  // is no one caller's signal to hand it, which is why `CoveringBulkProducer`
-  // takes no options parameter at all. The task always fires a (non-awaited)
+  // One collapsed invocation per request batch. No caller's signal reaches the
+  // producer -- the invocation may be shared with callers who haven't aborted,
+  // so there is no one caller's signal to hand it. Unless a shutdown cuts it
+  // off, the task always fires a (non-awaited)
   // cache.store() with the non-error results after the producer succeeds (so
   // its work isn't wasted even when every caller that triggered it has
   // aborted), and publishes the invocation's `produce` diagnostics message when
@@ -321,115 +362,125 @@ export function wrapBulkProducer<
         readonly req: CoveredRequest;
         readonly resourceType: string;
       }[],
-    ) => {
-      const start = performance.now();
+    ) =>
+      // An invocation can outlive the call that started it: a background
+      // refresh, or a caller that aborted. It also starts the write, so the
+      // whole of it is tracked.
+      shutdown.operations.run(async () => {
+        shutdown.throwIfCutOff();
 
-      const publishProduce = (
-        outcome: "success" | "error",
-        failedRequestCount?: number,
-      ) => {
-        // Building the arg for publishCacheProduce is O(batch-size), so it is
-        // especially worth not building when nobody is listening.
-        if (!cacheProduceChannel.hasSubscribers) {
-          return;
-        }
-        publishCacheProduce({
-          cache: cache.name,
-          trigger: invocation.trigger,
-          requests: requestItems.map((it) => ({
-            resourceType: it.resourceType,
-            resourceId: it.req.id,
-            directives: it.req.directives,
-          })),
-          collapsedCallerCount: invocation.attachedCallerCount(),
-          outcome,
-          failedRequestCount:
-            failedRequestCount ??
-            requestPairedProducerResults.reduce(
-              (count, result) => count + (result instanceof Error ? 1 : 0),
-              0,
-            ),
-          durationMs: performance.now() - start,
-        });
-      };
+        const start = performance.now();
 
-      const reqs = requestItems.map((it) => it.req);
-      let answers: (LooseAnswer | ErrorType)[];
-      try {
-        answers = await callProducerAndLog(reqs);
-        // A producer whose results do not line up 1:1 with the requests it was
-        // given violated its contract, and the positional (result, request)
-        // pairing is no longer trustworthy -- a dropped middle element would
-        // silently pair later results with the wrong requests. So nothing is
-        // stored and the WHOLE invocation fails: this throw rejects it,
-        // settling every waiting element's fetch as `producer-error` via the
-        // group's rejection handler.
-        //
-        // The `undefined` test catches a sparse array or an explicit
-        // `undefined` element hiding behind a correct `length`: `undefined` is
-        // never a legal result -- every `RequestPairedProducerResult` is an
-        // object and every `ErrorType` an `Error` -- so it is unambiguously a
-        // contract violation, not a value a producer meant to return.
-        if (
-          answers.length !== reqs.length ||
-          answers.some((r) => r === undefined)
-        ) {
-          const defined = answers.filter((r) => r !== undefined).length;
-          throw new Error(
-            `wrapBulkProducer: producer returned ${String(defined)} ` +
-              `results for ${String(reqs.length)} requests. Every request must receive exactly ` +
-              `one result or an Error element.`,
+        const publishProduce = (
+          outcome: "success" | "error",
+          failedRequestCount?: number,
+        ) => {
+          // Building the arg for publishCacheProduce is O(batch-size), so it is
+          // especially worth not building when nobody is listening.
+          if (!cacheProduceChannel.hasSubscribers) {
+            return;
+          }
+          publishCacheProduce({
+            cache: cache.name,
+            trigger: invocation.trigger,
+            requests: requestItems.map((it) => ({
+              resourceType: it.resourceType,
+              resourceId: it.req.id,
+              directives: it.req.directives,
+            })),
+            collapsedCallerCount: invocation.attachedCallerCount(),
+            outcome,
+            failedRequestCount:
+              failedRequestCount ??
+              requestPairedProducerResults.reduce(
+                (count, result) => count + (result instanceof Error ? 1 : 0),
+                0,
+              ),
+            durationMs: performance.now() - start,
+          });
+        };
+
+        const reqs = requestItems.map((it) => it.req);
+        let answers: (LooseAnswer | ErrorType)[];
+        try {
+          answers = await shutdown.run((producerOptions) =>
+            callProducerAndLog(reqs, producerOptions),
           );
+          // A producer whose results do not line up 1:1 with the requests it was
+          // given violated its contract, and the positional (result, request)
+          // pairing is no longer trustworthy -- a dropped middle element would
+          // silently pair later results with the wrong requests. So nothing is
+          // stored and the WHOLE invocation fails: this throw rejects it,
+          // settling every waiting element's fetch as `producer-error` via the
+          // group's rejection handler.
+          //
+          // The `undefined` test catches a sparse array or an explicit
+          // `undefined` element hiding behind a correct `length`: `undefined` is
+          // never a legal result -- every `RequestPairedProducerResult` is an
+          // object and every `ErrorType` an `Error` -- so it is unambiguously a
+          // contract violation, not a value a producer meant to return.
+          if (
+            answers.length !== reqs.length ||
+            answers.some((r) => r === undefined)
+          ) {
+            const defined = answers.filter((r) => r !== undefined).length;
+            throw new Error(
+              `wrapBulkProducer: producer returned ${String(defined)} ` +
+                `results for ${String(reqs.length)} requests. Every request must receive exactly ` +
+                `one result or an Error element.`,
+            );
+          }
+        } catch (error) {
+          publishProduce("error", reqs.length);
+          throw error;
         }
-      } catch (error) {
-        publishProduce("error", reqs.length);
-        throw error;
-      }
-      // From here on, a failed primary's slot holds its error, so every later
-      // step (the produce message's failed count, each caller's fallback or
-      // error) treats it like an Error slot. Its supplementals are stored
-      // with the other results' resources.
-      const failedPrimarySupplementals = answers.flatMap((answer) =>
-        isFailedPrimaryProducerResult(answer)
-          ? answer.supplementalResources
-          : [],
-      );
-      const requestPairedProducerResults: (LooseResult | ErrorType)[] =
-        answers.map((answer) =>
-          isFailedPrimaryProducerResult(answer) ? answer.error : answer,
+        // From here on, a failed primary's slot holds its error, so every later
+        // step (the produce message's failed count, each caller's fallback or
+        // error) treats it like an Error slot. Its supplementals are stored
+        // with the other results' resources.
+        const failedPrimarySupplementals = answers.flatMap((answer) =>
+          isFailedPrimaryProducerResult(answer)
+            ? answer.supplementalResources
+            : [],
         );
-      publishProduce("success");
+        const requestPairedProducerResults: (LooseResult | ErrorType)[] =
+          answers.map((answer) =>
+            isFailedPrimaryProducerResult(answer) ? answer.error : answer,
+          );
+        publishProduce("success");
 
-      // Extract all resources to store (main resources + supplemental resources),
-      // but NOT requests that failed. A failed primary adds only its
-      // supplementals.
-      const resourcesToStore = [
-        ...zip2(requestPairedProducerResults, reqs).flatMap(([result, req]) =>
-          result instanceof Error
-            ? []
-            : requestPairedProducerResultToResources<
-                SpecOf<RT>,
-                Validators,
-                Params
-              >(result, req.id),
-        ),
-        ...failedPrimarySupplementals,
-      ];
+        // Extract all resources to store (main resources + supplemental resources),
+        // but NOT requests that failed. A failed primary adds only its
+        // supplementals.
+        const resourcesToStore = [
+          ...zip2(requestPairedProducerResults, reqs).flatMap(
+            ([result, req]) =>
+              result instanceof Error
+                ? []
+                : requestPairedProducerResultToResources<
+                    SpecOf<RT>,
+                    Validators,
+                    Params
+                  >(result, req.id),
+          ),
+          ...failedPrimarySupplementals,
+        ];
 
-      logTrace(`attempting to store resources from bulk producer response`, {
-        resourcesToStore,
-      });
+        logTrace(`attempting to store resources from bulk producer response`, {
+          resourcesToStore,
+        });
 
-      const stored = (
-        resourcesToStore.length === 0
-          ? Promise.resolve()
-          : Promise.try(() => cache.store(resourcesToStore))
-      ).then(() => undefined);
-      void stored.catch((error: unknown) => {
-        logTrace(`error storing bulk producer's response`, error);
-      });
-      return { results: requestPairedProducerResults, stored };
-    },
+        const stored = shutdown.operations.track(
+          (resourcesToStore.length === 0
+            ? Promise.resolve()
+            : Promise.try(() => cache.store(resourcesToStore))
+          ).then(() => undefined),
+        );
+        void stored.catch((error: unknown) => {
+          logTrace(`error storing bulk producer's response`, error);
+        });
+        return { results: requestPairedProducerResults, stored };
+      }),
     collapseOverlappingRequestsTime * 1000,
     // See the COLLAPSE GRANULARITY note above.
     ([requestItems]) => stableStringify(requestItems.map((it) => it.req)),
@@ -438,7 +489,7 @@ export function wrapBulkProducer<
   const normalizeVaryBound = (vary: Vary<Params>) =>
     normalizeVary(cache.normalizeParamName, cache.normalizeParamValue, vary);
 
-  const wrappedBulkProducer = async function (
+  return async function (
     reqs: readonly PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>[],
     callOptions?: WrappedCallOptions,
   ): Promise<(LooseEntry | ErrorType | undefined)[]> {
@@ -877,16 +928,4 @@ export function wrapBulkProducer<
 
     return orderedResults;
   };
-
-  // SAFETY: the runtime function is id-erased internally (see LooseProducer
-  // in wrapProducer.ts), but every path upholds the per-id contract the
-  // signature promises: cache reads narrow by id, and each producer's
-  // request-paired results are stamped with their own requests' ids.
-  return wrappedBulkProducer as unknown as WrappedBulkProducerFn<
-    RT,
-    Covered,
-    Validators,
-    Params,
-    ErrorType
-  >;
 }

@@ -1,3 +1,4 @@
+import { PendingPromisesTracker } from "@zingage/scheduling";
 import { fileURLToPath } from "node:url";
 import { Piscina } from "piscina";
 import type {
@@ -83,6 +84,8 @@ export default class SqliteStore<
 
   #status: "open" | "closing" | "closed" = "open";
   #closePromise: Promise<void> | undefined;
+  /** Every worker task, including lazy cleanup. */
+  readonly #operations = new PendingPromisesTracker();
   #lazyCleanupPromise: Promise<void> | undefined;
   #lastLazyCleanupAt = 0;
 
@@ -226,63 +229,49 @@ export default class SqliteStore<
     await this.#write({ type: "delete", id });
   }
 
-  public async close(timeout?: number): Promise<void> {
+  public close(): Promise<void> {
     this.#closePromise ??= this.#closeGracefully();
-
-    return timeout === undefined
-      ? this.#closePromise
-      : withTimeout(this.#closePromise, timeout, async () => {
-          this.#status = "closed";
-          await Promise.all([
-            this.#writerPool.destroy(),
-            this.#readPool.destroy(),
-          ]);
-        });
+    return this.#closePromise;
   }
 
   async #closeGracefully(): Promise<void> {
-    if (this.#status === "closed") return;
     this.#status = "closing";
-    let readPoolClosed = false;
-    let writerPoolClosed = false;
-    let closeError: unknown;
 
+    // Drain first: Piscina's own close() has a deadline and abandons the tasks
+    // that are still running then.
+    await this.#operations.drain();
+
+    const failures: unknown[] = [];
     try {
-      try {
-        // Piscina does not expose a worker shutdown hook that it awaits. Read
-        // connections are released when Piscina terminates the read workers; the
-        // writer is closed explicitly below because it must checkpoint the WAL.
-        await this.#readPool.close();
-        readPoolClosed = true;
-      } catch (error) {
-        closeError = error;
-      }
+      // Piscina has no worker shutdown hook that it awaits. Close the writer
+      // explicitly, because it must checkpoint the WAL.
+      await this.#write(
+        { type: "close", checkpoint: true },
+        { allowWhenClosing: true },
+      );
+    } catch (error) {
+      failures.push(error);
+    }
 
-      try {
-        await this.#write(
-          { type: "close", checkpoint: true },
-          { allowWhenClosing: true },
-        );
-        await this.#writerPool.close();
-        writerPoolClosed = true;
-      } catch (error) {
-        closeError ??= error;
-      }
+    // No accepted task remains, so this only ends idle workers. That also
+    // releases the read connections.
+    const pools = await Promise.allSettled([
+      this.#readPool.destroy(),
+      this.#writerPool.destroy(),
+    ]);
+    pools.forEach((result) => {
+      if (result.status === "rejected") failures.push(result.reason);
+    });
 
-      if (closeError !== undefined) {
-        throw closeError;
-      }
-    } finally {
-      this.#status = "closed";
-      await Promise.all([
-        writerPoolClosed ? Promise.resolve() : this.#writerPool.destroy(),
-        readPoolClosed ? Promise.resolve() : this.#readPool.destroy(),
-      ]);
+    this.#status = "closed";
+
+    if (failures.length > 0) {
+      throw new AggregateError(failures, "SqliteStore failed to close");
     }
   }
 
   public async [Symbol.asyncDispose](): Promise<void> {
-    return this.close(60_000);
+    return this.close();
   }
 
   #prepareEntries(
@@ -404,9 +393,9 @@ export default class SqliteStore<
       return Promise.reject(new Error("SqliteStore is closed"));
     }
 
-    return this.#writerPool.run(message) as Promise<
-      WorkerResultForRequest<Message>
-    >;
+    return this.#operations.track(
+      this.#writerPool.run(message) as Promise<WorkerResultForRequest<Message>>,
+    );
   }
 
   #read<const Message extends ReadWorkerRequestInput>(
@@ -416,38 +405,10 @@ export default class SqliteStore<
       return Promise.reject(new Error("SqliteStore is closed"));
     }
 
-    return this.#readPool.run(message) as Promise<
-      WorkerResultForRequest<Message>
-    >;
+    return this.#operations.track(
+      this.#readPool.run(message) as Promise<WorkerResultForRequest<Message>>,
+    );
   }
 }
 
 const noopLogger: Logger = () => {};
-
-function withTimeout(
-  promise: Promise<void>,
-  timeoutMs: number,
-  onTimeout: () => Promise<void>,
-): Promise<void> {
-  if (!Number.isFinite(timeoutMs)) return promise;
-  if (timeoutMs < 0) {
-    return Promise.reject(
-      new Error("SqliteStore close timeout must be non-negative"),
-    );
-  }
-
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const timeoutPromise = new Promise<never>((_, reject) => {
-    timeout = setTimeout(() => {
-      void onTimeout().then(() => {
-        reject(new Error(`SqliteStore close timed out after ${timeoutMs}ms`));
-      }, reject);
-    }, timeoutMs);
-  });
-
-  return Promise.race([promise, timeoutPromise]).finally(() => {
-    if (timeout !== undefined) {
-      clearTimeout(timeout);
-    }
-  });
-}

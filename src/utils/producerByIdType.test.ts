@@ -5,6 +5,7 @@ import { describe, it, mock } from "node:test";
 import {
   expectRejection,
   freshFor100,
+  producerOptions,
   uniqueCacheName,
 } from "../../test/v2AcceptanceHelpers.js";
 import Cache from "../Cache.js";
@@ -85,10 +86,14 @@ describe("producerByIdType", () => {
         }),
       });
 
-      const direct = await producer({ ...emptyRequest, id: "site:1" });
+      const direct = await producer(
+        { ...emptyRequest, id: "site:1" },
+        producerOptions,
+      );
       expect(direct.content).to.equal("site-site:1");
       expect(
-        (await producer({ ...emptyRequest, id: "biz:1" })).content,
+        (await producer({ ...emptyRequest, id: "biz:1" }, producerOptions))
+          .content,
       ).to.equal("biz-biz:1");
       expect(siteProducer.mock.callCount()).to.equal(1);
 
@@ -120,10 +125,13 @@ describe("producerByIdType", () => {
 
       // Classifies fine, but to a type this producer doesn't cover.
       const uncovered = await expectRejection(() =>
-        producer({
-          ...emptyRequest,
-          id: "biz:1" as string as `site:${string}`,
-        }),
+        producer(
+          {
+            ...emptyRequest,
+            id: "biz:1" as string as `site:${string}`,
+          },
+          producerOptions,
+        ),
       );
       assert.ok(uncovered instanceof UnroutableIdError);
       expect(uncovered.detail).to.deep.equal({
@@ -137,10 +145,13 @@ describe("producerByIdType", () => {
 
       // Classifies to nothing at all.
       const unclassifiable = await expectRejection(() =>
-        producer({
-          ...emptyRequest,
-          id: "nope:1" as string as `site:${string}`,
-        }),
+        producer(
+          {
+            ...emptyRequest,
+            id: "nope:1" as string as `site:${string}`,
+          },
+          producerOptions,
+        ),
       );
       assert.ok(unclassifiable instanceof UnroutableIdError);
       expect(unclassifiable.detail.reason).to.equal("unclassifiable");

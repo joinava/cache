@@ -450,6 +450,39 @@ describe("SqliteStore", () => {
     );
   });
 
+  it("finishes accepted operations before close() resolves", async () => {
+    await withTempStore(async ({ databasePath, store }) => {
+      const settled: string[] = [];
+      const writes = Array.from({ length: 20 }, async (_, i) => {
+        await store.store([
+          { entry: makeEntry(`id:${i}`, `value:${i}`), maxStoreForSeconds: 60 },
+        ]);
+        settled.push(`write:${i}`);
+      });
+      const read = store.get("id:0", matchingParams).then(() => {
+        settled.push("read");
+      });
+
+      const closing = store.close();
+      assert.equal(store.close(), closing);
+      await closing;
+      await Promise.all([...writes, read]);
+      assert.equal(settled.length, 21);
+
+      const reopened = new SqliteStore<TestSpec, {}, TestParams>({
+        databasePath,
+      });
+      try {
+        assert.equal(
+          (await reopened.get("id:19", matchingParams))[0]?.content.value,
+          "value:19",
+        );
+      } finally {
+        await reopened.close();
+      }
+    });
+  });
+
   it("rejects all public operations after close", async () => {
     await withTempStore(async ({ store }) => {
       await store.close();

@@ -4,6 +4,7 @@ import { describe, it, mock } from "node:test";
 
 import {
   freshFor100,
+  producerOptions,
   uniqueCacheName,
 } from "../../test/v2AcceptanceHelpers.js";
 import Cache from "../Cache.js";
@@ -93,11 +94,14 @@ describe("bulkProducerByIdType", () => {
 
     // Interleaved so a positional-reassembly bug can't pass: each result must
     // land back on its OWN request's index.
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      producerOptions,
+    );
     expect(slots(results)).to.deep.equal([
       "site-site:1",
       "biz-biz:1",
@@ -126,10 +130,13 @@ describe("bulkProducerByIdType", () => {
         })),
     });
 
-    const results = await producer([
-      { ...emptyRequest, id: "site:dup", params: { v: "a" } },
-      { ...emptyRequest, id: "site:dup", params: { v: "b" } },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:dup", params: { v: "a" } },
+        { ...emptyRequest, id: "site:dup", params: { v: "b" } },
+      ],
+      producerOptions,
+    );
     expect(slots(results)).to.deep.equal([
       "site-site:dup#0",
       "site-site:dup#1",
@@ -153,11 +160,14 @@ describe("bulkProducerByIdType", () => {
 
     // Resolves rather than rejecting: a sub-producer's failure is per-request,
     // not an invocation failure.
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      producerOptions,
+    );
     expect(results[0]).to.equal(boom);
     expect(results[2]).to.equal(boom);
     expect(slots(results)).to.deep.equal([
@@ -190,11 +200,14 @@ describe("bulkProducerByIdType", () => {
         })),
     });
 
-    const results = await producer([
-      { ...emptyRequest, id: "site:1" },
-      { ...emptyRequest, id: "biz:1" },
-      { ...emptyRequest, id: "site:2" },
-    ]);
+    const results = await producer(
+      [
+        { ...emptyRequest, id: "site:1" },
+        { ...emptyRequest, id: "biz:1" },
+        { ...emptyRequest, id: "site:2" },
+      ],
+      producerOptions,
+    );
 
     expect(results[0]).to.equal(boom);
     expect(results[2]).to.equal(boom);
@@ -215,7 +228,10 @@ describe("bulkProducerByIdType", () => {
       },
     });
 
-    const results = await producer([{ ...emptyRequest, id: "site:1" }]);
+    const results = await producer(
+      [{ ...emptyRequest, id: "site:1" }],
+      producerOptions,
+    );
     const slot = results[0];
     expect(slot).to.be.instanceOf(Error);
     expect((slot as Error).message).to.match(
@@ -232,12 +248,11 @@ describe("bulkProducerByIdType", () => {
     // A HEALTHY sibling is wired up alongside to pin the blast radius: it still
     // runs, and one slice's contract violation still fails the whole invocation,
     // so its results are not delivered either.
-    const bizBulk = mock.fn(
-      async (reqs: readonly { readonly id: string }[]) =>
-        reqs.map((req) => ({
-          content: `biz-${req.id}`,
-          directives: freshFor100,
-        })),
+    const bizBulk = mock.fn(async (reqs: readonly { readonly id: string }[]) =>
+      reqs.map((req) => ({
+        content: `biz-${req.id}`,
+        directives: freshFor100,
+      })),
     );
     const producer = bulkProducerByIdType(registry, {
       site_day: async (reqs) =>
@@ -250,11 +265,14 @@ describe("bulkProducerByIdType", () => {
 
     await assert.rejects(
       async () =>
-        producer([
-          { ...emptyRequest, id: "site:1" },
-          { ...emptyRequest, id: "biz:1" },
-          { ...emptyRequest, id: "site:2" },
-        ]),
+        producer(
+          [
+            { ...emptyRequest, id: "site:1" },
+            { ...emptyRequest, id: "biz:1" },
+            { ...emptyRequest, id: "site:2" },
+          ],
+          producerOptions,
+        ),
       /the "site_day" producer returned a result count \(1\) that does not match the number of requests in its slice \(2\)/,
     );
     expect(bizBulk.mock.callCount()).to.equal(1);
@@ -276,7 +294,8 @@ describe("bulkProducerByIdType", () => {
     });
 
     await assert.rejects(
-      async () => producer([{ ...emptyRequest, id: "site:1" }]),
+      async () =>
+        producer([{ ...emptyRequest, id: "site:1" }], producerOptions),
       /the "site_day" producer returned a result count \(2\) that does not match the number of requests in its slice \(1\)/,
     );
   });

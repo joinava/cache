@@ -215,7 +215,7 @@ export function postgresStoreFixture() {
       async cleanup() {
         // eslint-disable-next-line no-console
         console.log("Cleaning up postgres store");
-        await postgresStore[Symbol.asyncDispose]();
+        await postgresStore.close();
         await postgres.query(`drop schema "${schemaName}" cascade`);
         await postgres.end();
       },

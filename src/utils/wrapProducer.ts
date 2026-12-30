@@ -29,6 +29,7 @@ import type {
   EntryForId,
   Logger,
   FailedPrimaryProducerResult,
+  ProducerCallOptions,
   RequestPairedProducerResult,
   Vary,
   PartialReadonlyConsumerRequest,
@@ -38,6 +39,10 @@ import {
   type CollapsedInvocation,
 } from "./collapsedTaskCreator.js";
 import { normalizeParams, normalizeVary } from "./normalization.js";
+import {
+  ProducerShutdown,
+  type WrappedProducerLifecycle,
+} from "./producerShutdown.js";
 import { PendingResources } from "./pendingResources.js";
 import {
   classifyCacheEntries,
@@ -131,6 +136,16 @@ export type WrapProducerOptions<
    */
   collapseOverlappingRequestsTime?: number;
   /**
+   * How long `[Symbol.asyncDispose]()` waits for producers, in milliseconds.
+   * It calls `close({ signal: AbortSignal.timeout(disposeTimeoutMs) })`, so
+   * the calls that still run then are cut off, and the disposal rejects with
+   * a `TimeoutError`. `Infinity` disables the deadline. A direct `close()`
+   * ignores this option.
+   *
+   * The default is 20 seconds.
+   */
+  disposeTimeoutMs?: number;
+  /**
    * A custom logger to use (optional).
    */
   logger?: Logger;
@@ -157,6 +172,7 @@ export type ResourceTypeProducer<
   Params extends AnyParams,
 > = (
   req: ReadonlyConsumerRequest<Params, IdOfResourceType<RT[K]>>,
+  options: ProducerCallOptions,
 ) => Promise<
   | RequestPairedProducerResult<
       SpecOf<RT>,
@@ -319,6 +335,7 @@ export type LooseProducer<
   Params extends AnyParams,
 > = (
   req: LooseRequestFor<RT, Params>,
+  options: ProducerCallOptions,
 ) => Promise<LooseAnswerFor<RT, Validators, Params>>;
 
 /**
@@ -481,7 +498,7 @@ type WrappedProducerFn<
     req: PartialReadonlyConsumerRequest<Params, Id>,
     options?: ProducerAllowedCallOptions,
   ): Promise<EntryForId<SpecOf<RT>, Validators, Params, Id>>;
-};
+} & WrappedProducerLifecycle;
 
 /**
  * Logged by both wrappers when a producer failure is absorbed by the request's
@@ -588,13 +605,11 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * signal is forwarded to `cache.get()`, so the store read can be aborted. If
  * the signal fires before the cache read completes, the function throws
  * without ever contacting the producer. Once the cache read resolves and the
- * producer must be called, no signal reaches the producer -- because that call
- * may be sharing one underlying producer invocation with other callers who have
- * not aborted. Producers accordingly take **no** `options` parameter at all
- * (see {@link CoveringProducer}): every producer call goes through the
- * collapsed-invocation task, so there is never a single caller's signal that
- * could be forwarded without letting one caller cancel another's work. The
- * caller's wait for the producer result is instead **raced** against the signal,
+ * producer must be called, the caller's signal does not reach the producer --
+ * because that call may be sharing one underlying producer invocation with other
+ * callers who have not aborted, and one caller must not cancel another's work.
+ * The signal that a producer does receive reports only a cut-off shutdown (see
+ * "Shutdown" below). The caller's wait for the producer result is instead **raced** against the signal,
  * so the caller can bail out immediately without waiting for the producer to
  * finish.
  *
@@ -602,7 +617,7 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * stored: the collapsed invocation always fires a (non-awaited)
  * `cache.store()` after the producer resolves (see the next section), so the
  * work is never wasted. The trade-off is that the producer itself cannot
- * observe the signal to cancel its own in-progress work (e.g., an outgoing
+ * observe the caller's signal to cancel its own in-progress work (e.g., an outgoing
  * HTTP request). Supporting that would require either (a) aborting the shared
  * task only when *all* callers have aborted, which adds significant
  * complexity, or (b) giving up request collapsing for callers that pass a
@@ -643,9 +658,19 @@ export function throwUnreachableAbort(signal: AbortSignal | undefined): never {
  * persistence. Overlay hits and stale fallbacks expose the selected entry's
  * original write. A stale return excludes its background refresh write;
  * a successful foreground refresh exposes that refresh's write.
- * Store shutdown guarantees differ: SQLite drains its writer, while MemoryStore
- * and PostgresStore do not drain outstanding writes. Postgres callers own the
- * database connection and must await persistence before closing that connection.
+ * `close()` waits for these writes too.
+ *
+ * ## Shutdown
+ *
+ * The returned function has `close()` and `[Symbol.asyncDispose]()`; see
+ * {@link WrappedProducerLifecycle}. Close wrappers before their cache, and the
+ * cache before the resources that its store and the producers use. If one
+ * wrapper's producer calls another wrapper, close the calling one first.
+ *
+ * `close()` waits for producers without a limit, unless it gets a signal:
+ * `close({ signal })` cuts producer work off when the signal aborts, and then
+ * rejects (see {@link CloseOptions}). Every producer call receives
+ * `{ signal }` as its second argument, which aborts at the same time.
  *
  * @param options - The cache to wrap, plus the wrapping behaviour; see
  *   {@link WrapProducerOptions}. `options.cache` is where values returned by
@@ -669,6 +694,32 @@ export default function wrapProducer<
   options: WrapProducerOptions<RT, Validators, Params>,
   producer: CoveringProducer<RT, Covered, Validators, Params>,
 ): WrappedProducerFn<RT, Covered, Validators, Params> {
+  const shutdown = new ProducerShutdown(options.cache.name);
+  // SAFETY: the runtime function is id-erased internally (see LooseProducer),
+  // but every path upholds the per-id contract the signature promises: the
+  // cache read narrows by id, and the producer's request-paired result is
+  // stamped with the request's own id.
+  return shutdown.guard(
+    unguardedWrapProducer(options, producer, shutdown),
+    options.disposeTimeoutMs,
+  ) as unknown as WrappedProducerFn<RT, Covered, Validators, Params>;
+}
+
+/**
+ * {@link wrapProducer} without its public shell: the returned function has no
+ * `close()` and does not check whether the wrapper is closed. The hashed-input
+ * wrapper builds on it, so that both layers share one `shutdown`.
+ */
+export function unguardedWrapProducer<
+  RT extends ResourceTypes,
+  Covered extends ResourceTypeName<RT>,
+  Validators extends AnyValidators,
+  Params extends AnyParams,
+>(
+  options: WrapProducerOptions<RT, Validators, Params>,
+  producer: CoveringProducer<RT, Covered, Validators, Params>,
+  shutdown: ProducerShutdown,
+) {
   const {
     cache,
     collapseOverlappingRequestsTime = 3,
@@ -708,11 +759,14 @@ export default function wrapProducer<
     normalizeVaryBound,
   );
 
-  const callProducerAndLog = async (req: LooseRequest) => {
+  const callProducerAndLog = async (
+    req: LooseRequest,
+    producerOptions: ProducerCallOptions,
+  ) => {
     logTrace("contacting producer", req);
     let resp: LooseAnswerFor<RT, Validators, Params>;
     try {
-      resp = await looseProducer(req);
+      resp = await looseProducer(req, producerOptions);
     } catch (error: unknown) {
       // A by-id-type producer routes ids itself and may throw a special
       // UnroutableIdError if the id can't be classified to a covered type.
@@ -782,10 +836,9 @@ export default function wrapProducer<
   // what keeps bypass (`maxAge: 0`) invocations from ever being shared with
   // plain-miss callers.
   //
-  // No signal reaches the producer (`CoveringProducer` takes no options
-  // parameter at all), because the
-  // task may be shared with other callers who haven't aborted. It always
-  // fires a (non-awaited) cache.store() after the producer resolves. This is
+  // No caller's signal reaches the producer, because the task may be shared
+  // with other callers who haven't aborted. Unless a shutdown cuts it off, it
+  // always fires a (non-awaited) cache.store() after the producer resolves. This is
   // critical for the abort-signal design: since collapsed producer calls
   // don't receive a signal and can't be cancelled by individual callers, we
   // rely on the fact that the producer's work always flows into the cache --
@@ -807,73 +860,83 @@ export default function wrapProducer<
       invocation: CollapsedInvocation,
       req: LooseRequest,
       resourceType: string,
-    ) => {
-      const start = performance.now();
-      let answer: LooseAnswerFor<RT, Validators, Params>;
+    ) =>
+      // An invocation can outlive the call that started it: a background
+      // refresh, or a caller that aborted. It also starts the write, so the
+      // whole of it is tracked.
+      shutdown.operations.run(async () => {
+        shutdown.throwIfCutOff();
 
-      const publishProduce = (outcome: "success" | "error") => {
-        // `publish` would discard the message, but not before the argument was
-        // built -- so the test has to be here, not left to the channel. Same
-        // reasoning as the bulk wrapper and `Cache.store`.
-        if (!cacheProduceChannel.hasSubscribers) {
-          return;
+        const start = performance.now();
+        let answer: LooseAnswerFor<RT, Validators, Params>;
+
+        const publishProduce = (outcome: "success" | "error") => {
+          // `publish` would discard the message, but not before the argument was
+          // built -- so the test has to be here, not left to the channel. Same
+          // reasoning as the bulk wrapper and `Cache.store`.
+          if (!cacheProduceChannel.hasSubscribers) {
+            return;
+          }
+          publishCacheProduce({
+            cache: cache.name,
+            trigger: invocation.trigger,
+            requests: [
+              { resourceType, resourceId: req.id, directives: req.directives },
+            ],
+            collapsedCallerCount: invocation.attachedCallerCount(),
+            outcome,
+            failedRequestCount: outcome === "error" ? 1 : 0,
+            durationMs: performance.now() - start,
+          });
+        };
+
+        try {
+          answer = await shutdown.run((producerOptions) =>
+            callProducerAndLog(req, producerOptions),
+          );
+        } catch (error) {
+          publishProduce("error");
+          throw error;
         }
-        publishCacheProduce({
-          cache: cache.name,
-          trigger: invocation.trigger,
-          requests: [
-            { resourceType, resourceId: req.id, directives: req.directives },
-          ],
-          collapsedCallerCount: invocation.attachedCallerCount(),
-          outcome,
-          failedRequestCount: outcome === "error" ? 1 : 0,
-          durationMs: performance.now() - start,
+        // A failed primary is a failed request, but its supplementals are still
+        // stored below, before its error is thrown.
+        publishProduce(
+          isFailedPrimaryProducerResult(answer) ? "error" : "success",
+        );
+
+        logTrace(`attempting to store response.`);
+        // Share one fallback date with the actual write and any later pending
+        // lookup. Lazy normalization must not reset the resource's age.
+        const now = new Date();
+        const resources = (
+          isFailedPrimaryProducerResult(answer)
+            ? answer.supplementalResources
+            : requestPairedProducerResultToResources(answer, req.id)
+        ).map((resource) => ({ ...resource, date: resource.date ?? now }));
+        const stored = shutdown.operations.track(
+          Promise.try(() => cache.store(resources)).then(() => {
+            logTrace(`successfully stored producer's response`);
+          }),
+        );
+        void stored.catch((error: unknown) => {
+          logTrace(`error storing producer's response`, error);
         });
-      };
 
-      try {
-        answer = await callProducerAndLog(req);
-      } catch (error) {
-        publishProduce("error");
-        throw error;
-      }
-      // A failed primary is a failed request, but its supplementals are still
-      // stored below, before its error is thrown.
-      publishProduce(
-        isFailedPrimaryProducerResult(answer) ? "error" : "success",
-      );
+        pendingResources.track(resources, stored, now);
 
-      logTrace(`attempting to store response.`);
-      // Share one fallback date with the actual write and any later pending
-      // lookup. Lazy normalization must not reset the resource's age.
-      const now = new Date();
-      const resources = (
-        isFailedPrimaryProducerResult(answer)
-          ? answer.supplementalResources
-          : requestPairedProducerResultToResources(answer, req.id)
-      ).map((resource) => ({ ...resource, date: resource.date ?? now }));
-      const stored = Promise.try(() => cache.store(resources)).then(() => {
-        logTrace(`successfully stored producer's response`);
-      });
-      void stored.catch((error: unknown) => {
-        logTrace(`error storing producer's response`, error);
-      });
-
-      pendingResources.track(resources, stored, now);
-
-      if (isFailedPrimaryProducerResult(answer)) {
-        // Every attached caller handles this like a thrown producer error.
-        throw answer.error;
-      }
-      return { result: answer, stored };
-    },
+        if (isFailedPrimaryProducerResult(answer)) {
+          // Every attached caller handles this like a thrown producer error.
+          throw answer.error;
+        }
+        return { result: answer, stored };
+      }),
     collapseOverlappingRequestsTime * 1000,
     // The key covers the full request (id, params, directives) but not the
     // resourceType arg, which is derived from the id and so adds nothing.
     ([req]) => stableStringify(req),
   );
 
-  const wrappedProducer = async function (
+  return async function (
     req: PartialReadonlyConsumerRequest<Params, SpecOf<RT>["id"]>,
     callOptions?: WrappedCallOptions,
   ): Promise<LooseEntry | undefined> {
@@ -1173,17 +1236,6 @@ export default function wrapProducer<
       usableIfError,
     );
   };
-
-  // SAFETY: the runtime function is id-erased internally (see LooseProducer),
-  // but every path upholds the per-id contract the signature promises: the
-  // cache read narrows by id, and the producer's request-paired result is
-  // stamped with the request's own id.
-  return wrappedProducer as unknown as WrappedProducerFn<
-    RT,
-    Covered,
-    Validators,
-    Params
-  >;
 }
 
 export function isRequestingCacheBypass(
