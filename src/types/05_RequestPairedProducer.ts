@@ -10,8 +10,9 @@ import type {
 /** What a wrapper passes to every producer call, after the request(s). */
 export type ProducerCallOptions = {
   /**
-   * Aborts when the signal passed to the wrapper's `close()` does, and never
-   * for any other reason. The wrapper then stops waiting for the call and
+   * Belongs to this producer call. It aborts if the signal passed to the
+   * wrapper's `close()` does while the call runs, and never for any other
+   * reason. The wrapper then stops waiting for the call and
    * drops its result, so a producer can pass this signal on (for example, to
    * `fetch`) to stop work that nobody will use.
    */

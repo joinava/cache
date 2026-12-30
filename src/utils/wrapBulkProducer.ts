@@ -314,11 +314,12 @@ export function unguardedWrapBulkProducer<
 
   const callProducerAndLog = async (
     reqs: readonly CoveredRequest[],
+    producerOptions: ProducerCallOptions,
   ): Promise<(LooseAnswer | ErrorType)[]> => {
     logTrace("contacting bulk producer", { reqs });
     let responses: (LooseAnswer | ErrorType)[];
     try {
-      responses = await producer(reqs, shutdown.producerOptions);
+      responses = await producer(reqs, producerOptions);
     } catch (error: unknown) {
       // A by-id-type producer routes ids itself and may throw a special
       // UnroutableIdError if the id can't be classified to a covered type.
@@ -401,7 +402,9 @@ export function unguardedWrapBulkProducer<
       const reqs = requestItems.map((it) => it.req);
       let answers: (LooseAnswer | ErrorType)[];
       try {
-        answers = await shutdown.run(() => callProducerAndLog(reqs));
+        answers = await shutdown.run((producerOptions) =>
+          callProducerAndLog(reqs, producerOptions),
+        );
         // A producer whose results do not line up 1:1 with the requests it was
         // given violated its contract, and the positional (result, request)
         // pairing is no longer trustworthy -- a dropped middle element would

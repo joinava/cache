@@ -759,11 +759,14 @@ export function unguardedWrapProducer<
     normalizeVaryBound,
   );
 
-  const callProducerAndLog = async (req: LooseRequest) => {
+  const callProducerAndLog = async (
+    req: LooseRequest,
+    producerOptions: ProducerCallOptions,
+  ) => {
     logTrace("contacting producer", req);
     let resp: LooseAnswerFor<RT, Validators, Params>;
     try {
-      resp = await looseProducer(req, shutdown.producerOptions);
+      resp = await looseProducer(req, producerOptions);
     } catch (error: unknown) {
       // A by-id-type producer routes ids itself and may throw a special
       // UnroutableIdError if the id can't be classified to a covered type.
@@ -887,7 +890,9 @@ export function unguardedWrapProducer<
       };
 
       try {
-        answer = await shutdown.run(() => callProducerAndLog(req));
+        answer = await shutdown.run((producerOptions) =>
+          callProducerAndLog(req, producerOptions),
+        );
       } catch (error) {
         publishProduce("error");
         throw error;

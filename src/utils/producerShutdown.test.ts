@@ -297,6 +297,31 @@ for (const [name, wrap] of Object.entries(wrappers)) {
       await cache.close();
     });
 
+    it("aborts the signals of running producer calls only", async () => {
+      const producer = stuckProducer();
+      const cache = cacheOver();
+      const finished: AbortSignal[] = [];
+      const client = wrap({ cache }, async (id, signal) => {
+        if (id !== "finished") return producer.produce(id, signal);
+        finished.push(signal);
+        return { content: id, directives: freshFor100 };
+      });
+
+      await client.get("finished");
+      const callRejects = rejectsWithDeadline(client.get("a"));
+      await producer.started();
+      await rejectsWithDeadline(
+        client.close({ signal: AbortSignal.abort(deadline) }),
+      );
+      await callRejects;
+      assert.equal(producer.signals[0]?.reason, deadline);
+      assert.deepEqual(
+        finished.map(({ aborted }) => aborted),
+        [false],
+      );
+      await cache.close();
+    });
+
     it("cuts off a background refresh", async () => {
       const producer = stuckProducer();
       const cache = cacheOver();

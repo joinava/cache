@@ -414,21 +414,7 @@ When the signal aborts:
 - Results that arrive later are dropped, so nothing reaches the cache after `close()` settles.
 - `close()` rejects with the signal's reason if it cut any work off. Otherwise it resolves.
 
-**Remove any listener that a producer adds to its signal.** All producer calls of one wrapper share one signal, which lives as long as the wrapper. A listener that stays after its call ends uses memory until then, and a cutoff still runs it. `fetch` and the `node:timers/promises` functions remove their own listeners. For other work, use `addAbortListener`:
-
-```ts
-import { addAbortListener } from "node:events";
-
-const getReport = wrapProducer({ cache }, async ({ id }, { signal }) => {
-  signal.throwIfAborted();
-  const job = startReportJob(id);
-  using _listener = addAbortListener(signal, () => job.cancel());
-  // Keep the `await`: without it, the listener is removed before the job ends.
-  return await job.result;
-});
-```
-
-`{ once: true }` is not enough, because it removes a listener only after the signal aborts.
+**Each producer call has its own signal.** A listener that a producer adds to it is released with the call. The signal no longer reports a cutoff once the call has ended, so it does not reach work that a producer leaves running after it returns.
 
 The signal does not limit cache reads and writes: `close()` still waits for those. A producer that ignores its signal can keep running, so what it uses is not safe to close until it stops.
 

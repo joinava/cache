@@ -5,6 +5,7 @@
  *
  * @module
  */
+import { addAbortListener } from "node:events";
 import type { ProducerCallOptions } from "../types/05_RequestPairedProducer.js";
 import { PendingOperations } from "./pendingOperations.js";
 import { raceWithSignal } from "./utils.js";
@@ -69,11 +70,6 @@ export class ProducerShutdown {
   /** What `close()` waits for. */
   readonly operations = new PendingOperations();
 
-  /** What each producer call receives. */
-  readonly producerOptions: ProducerCallOptions = {
-    signal: this.#cutoff.signal,
-  };
-
   constructor(cacheName: string) {
     this.#cacheName = cacheName;
   }
@@ -89,11 +85,25 @@ export class ProducerShutdown {
    * Runs `start` synchronously, and rejects with the cutoff's reason as soon
    * as it happens, even if `start`'s promise never settles. `start` does not
    * run after the cutoff.
+   *
+   * `start` receives a signal of its own, linked to the cutoff only until this
+   * method ends. So a listener that `start` leaves on it is freed with the
+   * call, instead of staying for the wrapper's lifetime.
    */
-  async run<T>(start: () => T | Promise<T>): Promise<T> {
+  async run<T>(
+    start: (options: ProducerCallOptions) => T | Promise<T>,
+  ): Promise<T> {
     this.throwIfCutOff();
+    const cutoff = this.#cutoff.signal;
+    const call = new AbortController();
+    using _link = addAbortListener(cutoff, () => {
+      call.abort(cutoff.reason);
+    });
     try {
-      return await raceWithSignal(Promise.try(start), this.#cutoff.signal);
+      return await raceWithSignal(
+        Promise.try(start, { signal: call.signal }),
+        call.signal,
+      );
     } catch (error) {
       this.throwIfCutOff();
       throw error;
