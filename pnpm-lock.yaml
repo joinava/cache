@@ -12,11 +12,8 @@ importers:
   .:
     dependencies:
       '@zingage/scheduling':
-        specifier: ^2.0.0
-        version: 2.0.0(@zingage/errors@2.2.1)
-      dataloader:
-        specifier: ^2.2.3
-        version: 2.2.3
+        specifier: ^2.0.1
+        version: 2.0.1(@zingage/errors@2.2.1)
       debug:
         specifier: ^4.4.1
         version: 4.4.3
@@ -398,8 +395,8 @@ packages:
   '@zingage/errors@2.2.1':
     resolution: {integrity: sha512-wUl+8V5PHvkbldS65q8o2YHzWzhj7nD+hbqtlZV0juuZBu32LzXZAI30RLQyV76JrU+TTmmQD0ojeclGM2yzGg==}
 
-  '@zingage/scheduling@2.0.0':
-    resolution: {integrity: sha512-5u/5A4COUs5Ipb9rx3jRiG+MkiHfty32CfeOUmVMtLMdz1Fe4ewyXjy5Nn+OAKd1ZC2Vgs1uFP9UVXp+I1N30Q==}
+  '@zingage/scheduling@2.0.1':
+    resolution: {integrity: sha512-JFYS8T1pjvnqgzGeDG/rb1PEahSbmhXmeE8aVvsvBltTDSLKAUpMStCRKdoqnwpLQ+Jyha8uBuT1DJFCgQuDvw==}
     engines: {node: '>=26.0.0'}
     peerDependencies:
       '@zingage/errors': ^2.2.1
@@ -427,9 +424,6 @@ packages:
   cross-spawn@7.0.6:
     resolution: {integrity: sha512-uV2QOWP2nWzsy2aMp8aRibhi9dlzF5Hgh5SHaB9OiTGEyDTiJJyx0uy51QXdyWbtAHNua4XJzUKca3OzKUd3vA==}
     engines: {node: '>= 8'}
-
-  dataloader@2.2.3:
-    resolution: {integrity: sha512-y2krtASINtPFS1rSDjacrFgn1dcUuoREVabwlOGOe4SdxenREqwjwjElAdwvbGM7kgZz9a3KVicWR7vcz8rnzA==}
 
   debug@4.4.3:
     resolution: {integrity: sha512-RGwwWnwQvkVfavKVt22FGLw+xYSdzARwm0ru6DhTVA3umU5hZc28V3kO4stgYryrTlLpuvgI9GiijltAjNbcqA==}
@@ -929,7 +923,7 @@ snapshots:
       type-party: 0.10.2
       zod: 4.6.7
 
-  '@zingage/scheduling@2.0.0(@zingage/errors@2.2.1)':
+  '@zingage/scheduling@2.0.1(@zingage/errors@2.2.1)':
     dependencies:
       '@zingage/errors': 2.2.1
       debug: 4.4.3
@@ -960,8 +954,6 @@ snapshots:
       path-key: 3.1.1
       shebang-command: 2.0.0
       which: 2.0.2
-
-  dataloader@2.2.3: {}
 
   debug@4.4.3:
     dependencies:

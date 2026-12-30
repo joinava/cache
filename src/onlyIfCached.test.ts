@@ -12,15 +12,13 @@ import {
   waitUntil,
   TWO_TYPE_REGISTRY,
 } from "../test/v2AcceptanceHelpers.js";
-import Cache from "./Cache.js";
+import Cache from "./cache/Cache.js";
 import {
   MemoryStore,
-  wrapBulkHashedInputProducer,
-  wrapBulkProducer,
   wrapHashedInputProducer,
   type OnlyIfCached,
 } from "./index.js";
-import wrapProducer from "./utils/wrapProducer.js";
+import wrapProducer from "./wrapProducer/wrapProducer.js";
 
 /**
  * The `onlyIfCached` call option: a request answered only from the cache,
@@ -59,7 +57,6 @@ const makeHarness = (label: string) => {
   const name = uniqueCacheName(label);
   const store = new MemoryStore();
   const cache = new Cache({
-    batchReads: false,
     store,
     name,
     resourceTypes: TWO_TYPE_REGISTRY,
@@ -96,14 +93,14 @@ const missMessage = (
   directivesImpliedBypass,
 });
 
-describe("onlyIfCached: wrapProducer", () => {
+describe("onlyIfCached: get", () => {
   it("returns undefined on a miss, never calls the producer, and reports missed-on-only-if-cached", async () => {
     await using h = makeHarness("oic-miss");
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
     const onStore = mock.fn((_stored: Promise<void>) => {});
 
     for (const onlyIfCached of [serveAndRevalidate, treatAsMiss]) {
-      const res = await get({ id: "site:a" }, { onlyIfCached, onStore });
+      const res = await get.get({ id: "site:a" }, { onlyIfCached, onStore });
       expect(res).to.equal(undefined);
     }
 
@@ -123,9 +120,9 @@ describe("onlyIfCached: wrapProducer", () => {
     await h.cache.store([
       { id: "site:a", content: "cached", directives: freshFor100 },
     ]);
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
 
-    const res = await get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
+    const res = await get.get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
     expect(res?.content).to.equal("cached");
     expect(h.producer.mock.callCount()).to.equal(0);
     expectCachePathFetch(h.capture.fetch[0], {
@@ -141,9 +138,9 @@ describe("onlyIfCached: wrapProducer", () => {
   it('"serve-and-revalidate" serves a usable-while-revalidate entry and revalidates in the background', async () => {
     await using h = makeHarness("oic-swr-serve");
     await h.cache.store([staleWhileRevalidateEntry("site:a")]);
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
 
-    const res = await get(
+    const res = await get.get(
       { id: "site:a" },
       { onlyIfCached: serveAndRevalidate },
     );
@@ -159,9 +156,9 @@ describe("onlyIfCached: wrapProducer", () => {
   it('"treat-as-miss" returns undefined for a usable-while-revalidate entry and never contacts the producer', async () => {
     await using h = makeHarness("oic-swr-miss");
     await h.cache.store([staleWhileRevalidateEntry("site:a")]);
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
 
-    const res = await get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
+    const res = await get.get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
     expect(res).to.equal(undefined);
     expect(h.capture.fetch).to.deep.equal([missMessage(h.name, "site:a")]);
     // Give a (wrongly started) background revalidation time to show up.
@@ -173,10 +170,12 @@ describe("onlyIfCached: wrapProducer", () => {
   it("does not serve an entry that is usable only if the producer errors", async () => {
     await using h = makeHarness("oic-if-error");
     await h.cache.store([staleIfErrorOnlyEntry("site:a")]);
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
 
     for (const onlyIfCached of [serveAndRevalidate, treatAsMiss]) {
-      expect(await get({ id: "site:a" }, { onlyIfCached })).to.equal(undefined);
+      expect(await get.get({ id: "site:a" }, { onlyIfCached })).to.equal(
+        undefined,
+      );
     }
     expect(h.producer.mock.callCount()).to.equal(0);
   });
@@ -188,11 +187,11 @@ describe("onlyIfCached: wrapProducer", () => {
       await release;
       return { content: "slow", directives: freshFor100 };
     });
-    const get = wrapProducer({ cache: h.cache }, slowProducer);
+    const get = wrapProducer({ cache: h.cache, produce: slowProducer });
 
-    const normal = get({ id: "site:a" });
+    const normal = get.get({ id: "site:a" });
     await waitUntil(() => slowProducer.mock.callCount() === 1, "producer");
-    const res = await get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
+    const res = await get.get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
     expect(res).to.equal(undefined);
 
     resolve();
@@ -213,10 +212,10 @@ describe("onlyIfCached: wrapProducer", () => {
         return realStore(...args);
       },
     );
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
 
-    expect((await get({ id: "site:a" })).content).to.equal("from-producer");
-    const res = await get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
+    expect((await get.get({ id: "site:a" })).content).to.equal("from-producer");
+    const res = await get.get({ id: "site:a" }, { onlyIfCached: treatAsMiss });
     expect(res?.content).to.equal("from-producer");
     expect(h.producer.mock.callCount()).to.equal(1);
     // The write had not landed, so the overlay answered...
@@ -232,11 +231,11 @@ describe("onlyIfCached: wrapProducer", () => {
       { id: "site:a", content: "cached", directives: freshFor100 },
     ]);
     const getSpy = mock.method(h.store, "get");
-    const get = wrapProducer({ cache: h.cache }, h.producer);
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
     const onStore = mock.fn((_stored: Promise<void>) => {});
 
     // e.g. a computed `Math.max(0, budget - elapsed)` that reached 0.
-    const res = await get(
+    const res = await get.get(
       { id: "site:a", directives: { maxAge: 0 } },
       { onlyIfCached: serveAndRevalidate, onStore },
     );
@@ -256,29 +255,32 @@ describe("onlyIfCached: wrapProducer", () => {
     mock.method(h.store, "get", async () => {
       throw readError;
     });
-    const get = wrapProducer(
-      { cache: h.cache, onCacheReadFailure: "call-producer" },
-      h.producer,
-    );
+    const get = wrapProducer({
+      cache: h.cache,
+      onCacheReadFailure: "call-producer",
+      produce: h.producer,
+    });
 
     const error = await expectRejection(
-      get({ id: "site:a" }, { onlyIfCached: serveAndRevalidate }),
+      get.get({ id: "site:a" }, { onlyIfCached: serveAndRevalidate }),
     );
     expect(error).to.equal(readError);
     expect(h.producer.mock.callCount()).to.equal(0);
-    expect(h.capture.fetch).to.deep.equal([]);
+    expect(h.capture.fetch.map((it) => it.disposition)).to.deep.equal([
+      "cache-read-error",
+    ]);
   });
 
   it("onlyIfCached: false behaves like a plain call", async () => {
     await using h = makeHarness("oic-false");
-    const get = wrapProducer({ cache: h.cache }, h.producer);
-    const res = await get({ id: "site:a" }, { onlyIfCached: false });
+    const get = wrapProducer({ cache: h.cache, produce: h.producer });
+    const res = await get.get({ id: "site:a" }, { onlyIfCached: false });
     expect(res?.content).to.equal("from-producer");
     expect(h.producer.mock.callCount()).to.equal(1);
   });
 });
 
-describe("onlyIfCached: wrapBulkProducer", () => {
+describe("onlyIfCached: getMany with produceMany", () => {
   const bulkProducerFor =
     (producer: ReturnType<typeof makeHarness>["producer"]) =>
     async (reqs: readonly { id: string }[]) =>
@@ -291,13 +293,13 @@ describe("onlyIfCached: wrapBulkProducer", () => {
       staleWhileRevalidateEntry("site:swr"),
       staleIfErrorOnlyEntry("site:if-error"),
     ]);
-    const get = wrapBulkProducer(
-      { cache: h.cache },
-      bulkProducerFor(h.producer),
-    );
+    const get = wrapProducer({
+      cache: h.cache,
+      produceMany: bulkProducerFor(h.producer),
+    });
     const ids = ["site:hit", "site:miss", "site:swr", "site:if-error"] as const;
 
-    const res = await get(
+    const res = await get.getMany(
       ids.map((id) => ({ id })),
       { onlyIfCached: treatAsMiss },
     );
@@ -317,7 +319,7 @@ describe("onlyIfCached: wrapBulkProducer", () => {
       ["site:if-error", "missed-on-only-if-cached"],
     ]);
 
-    const served = await get(
+    const served = await get.getMany(
       ids.map((id) => ({ id })),
       { onlyIfCached: serveAndRevalidate },
     );
@@ -339,13 +341,13 @@ describe("onlyIfCached: wrapBulkProducer", () => {
       { id: "site:a", content: "cached-a", directives: freshFor100 },
       { id: "site:b", content: "cached-b", directives: freshFor100 },
     ]);
-    const getManySpy = mock.method(h.store, "getMany");
-    const get = wrapBulkProducer(
-      { cache: h.cache },
-      bulkProducerFor(h.producer),
-    );
+    const getSpy = mock.method(h.store, "get");
+    const get = wrapProducer({
+      cache: h.cache,
+      produceMany: bulkProducerFor(h.producer),
+    });
 
-    const res = await get(
+    const res = await get.getMany(
       [{ id: "site:a" }, { id: "site:b", directives: { maxAge: 0 } }] as const,
       { onlyIfCached: serveAndRevalidate },
     );
@@ -353,11 +355,9 @@ describe("onlyIfCached: wrapBulkProducer", () => {
       res.map((it) => (it instanceof Error ? it : it?.content)),
     ).to.deep.equal(["cached-a", undefined]);
     expect(Object.keys(res)).to.deep.equal(["0", "1"]);
-    expect(
-      getManySpy.mock.calls.map((call) =>
-        call.arguments[0].map((req) => req.id),
-      ),
-    ).to.deep.equal([["site:a"]]);
+    expect(getSpy.mock.calls.map((call) => call.arguments[0].id)).to.deep.equal(
+      ["site:a"],
+    );
     expect(h.producer.mock.callCount()).to.equal(0);
     expect(
       h.capture.fetch.find((it) => it.resourceId === "site:b"),
@@ -366,40 +366,52 @@ describe("onlyIfCached: wrapBulkProducer", () => {
 
   it("an all-bypass batch misses without any read", async () => {
     await using h = makeHarness("oic-bulk-all-bypass");
-    const getManySpy = mock.method(h.store, "getMany");
-    const get = wrapBulkProducer(
-      { cache: h.cache },
-      bulkProducerFor(h.producer),
-    );
-
-    const res = await get([{ id: "site:a", directives: { maxAge: 0 } }], {
-      onlyIfCached: treatAsMiss,
+    const getSpy = mock.method(h.store, "get");
+    const get = wrapProducer({
+      cache: h.cache,
+      produceMany: bulkProducerFor(h.producer),
     });
+
+    const res = await get.getMany(
+      [{ id: "site:a", directives: { maxAge: 0 } }],
+      {
+        onlyIfCached: treatAsMiss,
+      },
+    );
     expect(res).to.deep.equal([undefined]);
-    expect(getManySpy.mock.callCount()).to.equal(0);
+    expect(getSpy.mock.callCount()).to.equal(0);
     expect(h.producer.mock.callCount()).to.equal(0);
     expect(h.capture.fetch).to.deep.equal([
       missMessage(h.name, "site:a", true),
     ]);
   });
 
-  it('rethrows a cache read failure even under onCacheReadFailure: "call-producer"', async () => {
+  it('puts a cache read failure in its slot even under onCacheReadFailure: "call-producer"', async () => {
     await using h = makeHarness("oic-bulk-read-failure");
     const readError = new Error("store down");
-    mock.method(h.store, "getMany", async () => {
-      throw readError;
+    await h.cache.store([
+      { id: "site:ok", content: "cached", directives: freshFor100 },
+    ]);
+    const realGet = h.store.get.bind(h.store);
+    mock.method(h.store, "get", async (...args: Parameters<typeof realGet>) => {
+      if (args[0].id === "site:down") throw readError;
+      return realGet(...args);
     });
-    const get = wrapBulkProducer(
-      { cache: h.cache },
-      bulkProducerFor(h.producer),
-    );
+    const get = wrapProducer({
+      cache: h.cache,
+      produceMany: bulkProducerFor(h.producer),
+    });
 
-    const error = await expectRejection(
-      get([{ id: "site:a" }], { onlyIfCached: treatAsMiss }),
+    const [down, ok] = await get.getMany(
+      [{ id: "site:down" }, { id: "site:ok" }],
+      { onlyIfCached: treatAsMiss },
     );
-    expect(error).to.equal(readError);
+    expect(down).to.equal(readError);
+    expect(ok instanceof Error ? ok : ok?.content).to.equal("cached");
     expect(h.producer.mock.callCount()).to.equal(0);
-    expect(h.capture.fetch).to.deep.equal([]);
+    expect(
+      h.capture.fetch.find((it) => it.resourceId === "site:down")?.disposition,
+    ).to.equal("cache-read-error");
   });
 });
 
@@ -421,18 +433,18 @@ describe("onlyIfCached: hashed-input wrappers", () => {
       produce,
     });
     expect(
-      (await compute("hit", { onlyIfCached: treatAsMiss }))?.content,
+      (await compute.get("hit", { onlyIfCached: treatAsMiss }))?.content,
     ).to.equal("cached");
-    expect(await compute("miss", { onlyIfCached: treatAsMiss })).to.equal(
+    expect(await compute.get("miss", { onlyIfCached: treatAsMiss })).to.equal(
       undefined,
     );
 
-    const computeMany = wrapBulkHashedInputProducer({
+    const computeMany = wrapHashedInputProducer({
       cache: h.cache,
       hashInput,
-      produce: async (inputs) => Promise.all(inputs.map(produce)),
+      produceMany: async (inputs) => Promise.all(inputs.map(produce)),
     });
-    const res = await computeMany(["hit", "miss"], {
+    const res = await computeMany.getMany(["hit", "miss"], {
       onlyIfCached: treatAsMiss,
     });
     expect(
@@ -449,23 +461,25 @@ describe("onlyIfCached: result types", () => {
       name: uniqueCacheName("oic-types"),
       resourceTypes: TWO_TYPE_REGISTRY,
     });
-    const get = wrapProducer({ cache }, async () => ({
-      content: "x",
-      directives: freshFor100,
-    }));
-    const getMany = wrapBulkProducer({ cache }, async (reqs) =>
-      reqs.map(() => ({ content: "x", directives: freshFor100 })),
-    );
+    const get = wrapProducer({
+      cache,
+      produce: async () => ({ content: "x", directives: freshFor100 }),
+    });
+    const getMany = wrapProducer({
+      cache,
+      produceMany: async (reqs) =>
+        reqs.map(() => ({ content: "x", directives: freshFor100 })),
+    });
     const hashInput = (input: string) => `site:${input}` as const;
     const compute = wrapHashedInputProducer({
       cache,
       hashInput,
       produce: async () => ({ content: "x", directives: freshFor100 }),
     });
-    const computeMany = wrapBulkHashedInputProducer({
+    const computeMany = wrapHashedInputProducer({
       cache,
       hashInput,
-      produce: async (inputs) =>
+      produceMany: async (inputs) =>
         inputs.map(() => ({ content: "x", directives: freshFor100 })),
     });
 
@@ -473,32 +487,32 @@ describe("onlyIfCached: result types", () => {
     // Typed exactly `false`, but not a literal at the call site.
     const off = false as false;
 
-    type Plain = Awaited<ReturnType<typeof get<"site:a">>>;
-    type HashedPlain = Awaited<ReturnType<typeof compute>>;
+    type Plain = Awaited<ReturnType<typeof get.get<"site:a">>>;
+    type HashedPlain = Awaited<ReturnType<typeof compute.get>>;
     expectType<IsEqual<undefined extends Plain ? true : false, false>>();
     expectType<IsEqual<undefined extends HashedPlain ? true : false, false>>();
 
     if (false as boolean) {
       const req = { id: "site:a" } as const;
 
-      // wrapProducer
-      const plainCall = get(req, {});
+      // get
+      const plainCall = get.get(req, {});
       expectType<IsEqual<Awaited<typeof plainCall>, Plain>>();
-      const withObject = get(req, { onlyIfCached: treatAsMiss });
-      const withLiteralFalse = get(req, { onlyIfCached: false });
-      const withFalseValue = get(req, { onlyIfCached: off });
-      const withUnion = get(req, { onlyIfCached: maybe });
+      const withObject = get.get(req, { onlyIfCached: treatAsMiss });
+      const withLiteralFalse = get.get(req, { onlyIfCached: false });
+      const withFalseValue = get.get(req, { onlyIfCached: off });
+      const withUnion = get.get(req, { onlyIfCached: maybe });
       expectType<IsEqual<Awaited<typeof withObject>, Plain | undefined>>();
       expectType<IsEqual<Awaited<typeof withLiteralFalse>, Plain>>();
       expectType<IsEqual<Awaited<typeof withFalseValue>, Plain>>();
       expectType<IsEqual<Awaited<typeof withUnion>, Plain | undefined>>();
 
-      // wrapBulkProducer
-      const bulkPlain = getMany([req]);
-      const bulkObject = getMany([req], { onlyIfCached: treatAsMiss });
-      const bulkLiteralFalse = getMany([req], { onlyIfCached: false });
-      const bulkFalseValue = getMany([req], { onlyIfCached: off });
-      const bulkUnion = getMany([req], { onlyIfCached: maybe });
+      // getMany
+      const bulkPlain = getMany.getMany([req]);
+      const bulkObject = getMany.getMany([req], { onlyIfCached: treatAsMiss });
+      const bulkLiteralFalse = getMany.getMany([req], { onlyIfCached: false });
+      const bulkFalseValue = getMany.getMany([req], { onlyIfCached: off });
+      const bulkUnion = getMany.getMany([req], { onlyIfCached: maybe });
       expectType<IsEqual<Awaited<typeof bulkPlain>[0], Plain | Error>>();
       expectType<
         IsEqual<Awaited<typeof bulkObject>[0], Plain | Error | undefined>
@@ -509,10 +523,10 @@ describe("onlyIfCached: result types", () => {
         IsEqual<Awaited<typeof bulkUnion>[0], Plain | Error | undefined>
       >();
 
-      // wrapHashedInputProducer
-      const hashedObject = compute("a", { onlyIfCached: treatAsMiss });
-      const hashedLiteralFalse = compute("a", { onlyIfCached: false });
-      const hashedUnion = compute("a", { onlyIfCached: maybe });
+      // hashed get
+      const hashedObject = compute.get("a", { onlyIfCached: treatAsMiss });
+      const hashedLiteralFalse = compute.get("a", { onlyIfCached: false });
+      const hashedUnion = compute.get("a", { onlyIfCached: maybe });
       expectType<
         IsEqual<Awaited<typeof hashedObject>, HashedPlain | undefined>
       >();
@@ -521,15 +535,17 @@ describe("onlyIfCached: result types", () => {
         IsEqual<Awaited<typeof hashedUnion>, HashedPlain | undefined>
       >();
 
-      // wrapBulkHashedInputProducer
-      const hashedManyPlain = computeMany(["a"]);
-      const hashedManyObject = computeMany(["a"], {
+      // hashed get
+      const hashedManyPlain = computeMany.getMany(["a"]);
+      const hashedManyObject = computeMany.getMany(["a"], {
         onlyIfCached: treatAsMiss,
       });
-      const hashedManyLiteralFalse = computeMany(["a"], {
+      const hashedManyLiteralFalse = computeMany.getMany(["a"], {
         onlyIfCached: false,
       });
-      const hashedManyUnion = computeMany(["a"], { onlyIfCached: maybe });
+      const hashedManyUnion = computeMany.getMany(["a"], {
+        onlyIfCached: maybe,
+      });
       expectType<
         IsEqual<Awaited<typeof hashedManyPlain>[number], HashedPlain | Error>
       >();
@@ -553,7 +569,7 @@ describe("onlyIfCached: result types", () => {
       >();
 
       // @ts-expect-error -- the mode must be chosen; `true` is not accepted.
-      void get(req, { onlyIfCached: true });
+      void get.get(req, { onlyIfCached: true });
     }
   });
 });

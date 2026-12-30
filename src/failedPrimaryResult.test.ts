@@ -10,14 +10,8 @@ import {
   freshFor100,
   uniqueCacheName,
 } from "../test/v2AcceptanceHelpers.js";
-import Cache from "./Cache.js";
-import {
-  MemoryStore,
-  wrapBulkHashedInputProducer,
-  wrapBulkProducer,
-  wrapHashedInputProducer,
-  wrapProducer,
-} from "./index.js";
+import Cache from "./cache/Cache.js";
+import { MemoryStore, wrapHashedInputProducer, wrapProducer } from "./index.js";
 
 /**
  * A producer may answer with a `FailedPrimaryProducerResult`: the requested
@@ -50,7 +44,7 @@ const storedContent = async (
 };
 
 describe("FailedPrimaryProducerResult", () => {
-  describe("wrapProducer", () => {
+  describe("wrapProducer with produce", () => {
     it("rejects with the error, stores the supplementals, and stores no primary", async () => {
       const { name, cache } = makeHarness("failed-primary-single");
       const failure = new Error("primary failed");
@@ -60,12 +54,12 @@ describe("FailedPrimaryProducerResult", () => {
           { id: "supp", content: "loaded", directives: freshFor100 },
         ],
       }));
-      const produce = wrapProducer({ cache }, producer);
+      const produce = wrapProducer({ cache, produce: producer });
       const capture = captureChannels(name);
       try {
         let stored: Promise<void> | undefined;
         const reason = await expectRejection(
-          produce({ id: "primary" }, { onStore: (it) => (stored = it) }),
+          produce.get({ id: "primary" }, { onStore: (it) => (stored = it) }),
         );
         expect(reason).to.eq(failure);
         // A rejected call gets no onStore hook, as for any producer error.
@@ -81,15 +75,16 @@ describe("FailedPrimaryProducerResult", () => {
         });
         expectProduceMessage(capture.produce[0], {
           cache: name,
+          autoBatched: false,
           trigger: "miss",
           requests: [{ resourceType: "visits", resourceId: "primary" }],
-          collapsedCallerCount: 1,
+          collapsedRequestCount: 0,
           outcome: "error",
           failedRequestCount: 1,
         });
 
         // The supplemental is a hit without another producer call.
-        const supp = await produce({ id: "supp" });
+        const supp = await produce.get({ id: "supp" });
         expect(supp.content).to.eq("loaded");
         expect(producer.mock.callCount()).to.eq(1);
 
@@ -115,19 +110,22 @@ describe("FailedPrimaryProducerResult", () => {
           date: new Date(Date.now() - 2_000),
         },
       ]);
-      const produce = wrapProducer({ cache }, async () => ({
-        error: new Error("primary failed"),
-        supplementalResources: [
-          { id: "supp", content: "loaded", directives: freshFor100 },
-        ],
-      }));
+      const produce = wrapProducer({
+        cache,
+        produce: async () => ({
+          error: new Error("primary failed"),
+          supplementalResources: [
+            { id: "supp", content: "loaded", directives: freshFor100 },
+          ],
+        }),
+      });
       const capture = captureChannels(name);
       try {
-        const res = await produce({ id: "primary" });
+        const res = await produce.get({ id: "primary" });
         expect(res.content).to.eq("old");
         expect(capture.fetch[0]?.disposition).to.eq("served-stale-after-error");
 
-        await produce({ id: "supp" });
+        await produce.get({ id: "supp" });
         expect(await storedContent(cache, "supp")).to.eq("loaded");
         expect(await storedContent(cache, "primary")).to.eq("old");
       } finally {
@@ -143,11 +141,11 @@ describe("FailedPrimaryProducerResult", () => {
         error: failure,
         supplementalResources: [],
       }));
-      const produce = wrapProducer({ cache }, producer);
+      const produce = wrapProducer({ cache, produce: producer });
       try {
         const reasons = await Promise.all([
-          expectRejection(produce({ id: "primary" })),
-          expectRejection(produce({ id: "primary" })),
+          expectRejection(produce.get({ id: "primary" })),
+          expectRejection(produce.get({ id: "primary" })),
         ]);
         expect(reasons).to.deep.eq([failure, failure]);
         expect(reasons[0]).to.eq(failure);
@@ -159,7 +157,7 @@ describe("FailedPrimaryProducerResult", () => {
     });
   });
 
-  describe("wrapBulkProducer", () => {
+  describe("wrapProducer with produceMany", () => {
     it("turns the slot into its error, keeps other slots, and stores the supplementals", async () => {
       const { name, cache } = makeHarness("failed-primary-bulk");
       const failure = new Error("b failed");
@@ -180,22 +178,23 @@ describe("FailedPrimaryProducerResult", () => {
               : { content: `content-${req.id}`, directives: freshFor100 },
           ),
       );
-      const produce = wrapBulkProducer({ cache }, producer);
+      const produce = wrapProducer({ cache, produceMany: producer });
       const capture = captureChannels(name);
       try {
-        const [a, b] = await produce([{ id: "a" }, { id: "b" }]);
+        const [a, b] = await produce.getMany([{ id: "a" }, { id: "b" }]);
         expect(a).to.not.be.instanceOf(Error);
         expect(a instanceof Error ? undefined : a.content).to.eq("content-a");
         expect(b).to.eq(failure);
 
         expectProduceMessage(capture.produce[0], {
           cache: name,
+          autoBatched: true,
           trigger: "miss",
           requests: [
             { resourceType: "visits", resourceId: "a" },
             { resourceType: "visits", resourceId: "b" },
           ],
-          collapsedCallerCount: 1,
+          collapsedRequestCount: 0,
           outcome: "success",
           failedRequestCount: 1,
         });
@@ -217,9 +216,12 @@ describe("FailedPrimaryProducerResult", () => {
       const slotError = Object.assign(new Error("slot failed"), {
         error: "detail",
       });
-      const produce = wrapBulkProducer({ cache }, async () => [slotError]);
+      const produce = wrapProducer({
+        cache,
+        produceMany: async () => [slotError],
+      });
       try {
-        const [only] = await produce([{ id: "a" }]);
+        const [only] = await produce.getMany([{ id: "a" }]);
         expect(only).to.eq(slotError);
       } finally {
         await cache.close();
@@ -231,32 +233,36 @@ describe("FailedPrimaryProducerResult", () => {
     // A producer may give successful and failed answers the same keys in the
     // same order, with the unused one `undefined`, so they share a V8 hidden
     // class.
-    it("wrapProducer reads `error: undefined` as success and `content: undefined` as failure", async () => {
+    it("produce reads `error: undefined` as success and `content: undefined` as failure", async () => {
       const { cache } = makeHarness("failed-primary-explicit-undefined");
       const failure = new Error("primary failed");
-      const produce = wrapProducer({ cache }, async (req) =>
-        req.id === "bad"
-          ? {
-              content: undefined,
-              error: failure,
-              directives: freshFor100,
-              supplementalResources: [
-                { id: "supp", content: "loaded", directives: freshFor100 },
-              ],
-            }
-          : {
-              content: `content-${req.id}`,
-              error: undefined,
-              directives: freshFor100,
-              supplementalResources: [],
-            },
-      );
+      const produce = wrapProducer({
+        cache,
+        produce: async (req) =>
+          req.id === "bad"
+            ? {
+                content: undefined,
+                error: failure,
+                directives: freshFor100,
+                supplementalResources: [
+                  { id: "supp", content: "loaded", directives: freshFor100 },
+                ],
+              }
+            : {
+                content: `content-${req.id}`,
+                error: undefined,
+                directives: freshFor100,
+                supplementalResources: [],
+              },
+      });
       try {
-        const good = await produce({ id: "good" });
+        const good = await produce.get({ id: "good" });
         expect(good.content).to.eq("content-good");
         expect(await storedContent(cache, "good")).to.eq("content-good");
 
-        expect(await expectRejection(produce({ id: "bad" }))).to.eq(failure);
+        expect(await expectRejection(produce.get({ id: "bad" }))).to.eq(
+          failure,
+        );
         expect(await storedContent(cache, "supp")).to.eq("loaded");
         expect(await storedContent(cache, "bad")).to.eq(undefined);
       } finally {
@@ -264,12 +270,12 @@ describe("FailedPrimaryProducerResult", () => {
       }
     });
 
-    it("wrapBulkProducer reads each slot by its `error` value", async () => {
+    it("produceMany reads each slot by its `error` value", async () => {
       const { cache } = makeHarness("failed-primary-bulk-explicit-undefined");
       const failure = new Error("b failed");
-      const produce = wrapBulkProducer(
-        { cache },
-        async (reqs: readonly { readonly id: string }[]) =>
+      const produce = wrapProducer({
+        cache,
+        produceMany: async (reqs: readonly { readonly id: string }[]) =>
           reqs.map((req) =>
             req.id === "b"
               ? {
@@ -291,9 +297,9 @@ describe("FailedPrimaryProducerResult", () => {
                   supplementalResources: [],
                 },
           ),
-      );
+      });
       try {
-        const [a, b] = await produce([{ id: "a" }, { id: "b" }]);
+        const [a, b] = await produce.getMany([{ id: "a" }, { id: "b" }]);
         expect(a instanceof Error ? undefined : a.content).to.eq("content-a");
         expect(b).to.eq(failure);
         await waitForStore(cache, "b-supp");
@@ -306,7 +312,7 @@ describe("FailedPrimaryProducerResult", () => {
   });
 
   describe("an `error` value that is not an Error", () => {
-    it("wrapBulkProducer treats a slot with `error: null` as a success", async () => {
+    it("produceMany treats a slot with `error: null` as a success", async () => {
       const { cache } = makeHarness("failed-primary-bulk-null-error");
       // An untyped (JS) producer may set `error: null` on a success. The
       // types forbid it, so this test builds the answer as an untyped value.
@@ -315,11 +321,14 @@ describe("FailedPrimaryProducerResult", () => {
         error: null,
         directives: freshFor100,
       };
-      const produce = wrapBulkProducer({ cache }, async () => [
-        untypedAnswer as { content: string; directives: typeof freshFor100 },
-      ]);
+      const produce = wrapProducer({
+        cache,
+        produceMany: async () => [
+          untypedAnswer as { content: string; directives: typeof freshFor100 },
+        ],
+      });
       try {
-        const [a] = await produce([{ id: "a" }]);
+        const [a] = await produce.getMany([{ id: "a" }]);
         expect(a instanceof Error ? undefined : a.content).to.eq("content-a");
         await waitForStore(cache, "a");
         expect(await storedContent(cache, "a")).to.eq("content-a");
@@ -347,7 +356,9 @@ describe("FailedPrimaryProducerResult", () => {
         }),
       });
       try {
-        expect(await expectRejection(produce({ text: "a" }))).to.eq(failure);
+        expect(await expectRejection(produce.get({ text: "a" }))).to.eq(
+          failure,
+        );
         await waitForStore(cache, "computed:sib");
         expect(await storedContent(cache, "computed:sib")).to.eq("SIB");
         expect(await storedContent(cache, "computed:a")).to.eq(undefined);
@@ -368,19 +379,21 @@ describe("FailedPrimaryProducerResult", () => {
         }),
       });
       try {
-        expect(await expectRejection(produce({ text: "a" }))).to.eq(failure);
+        expect(await expectRejection(produce.get({ text: "a" }))).to.eq(
+          failure,
+        );
       } finally {
         await cache.close();
       }
     });
 
-    it("wrapBulkHashedInputProducer turns the slot into its error and stores the supplementals", async () => {
+    it("wrapHashedInputProducer with produceMany turns the slot into its error and stores the supplementals", async () => {
       const { cache } = makeHarness("failed-primary-bulk-hashed");
       const failure = new Error("b failed");
-      const produce = wrapBulkHashedInputProducer({
+      const produce = wrapHashedInputProducer({
         cache,
         hashInput,
-        produce: async (inputs) =>
+        produceMany: async (inputs) =>
           inputs.map((input) =>
             input.text === "b"
               ? {
@@ -397,7 +410,7 @@ describe("FailedPrimaryProducerResult", () => {
           ),
       });
       try {
-        const [a, b] = await produce([{ text: "a" }, { text: "b" }]);
+        const [a, b] = await produce.getMany([{ text: "a" }, { text: "b" }]);
         expect(a instanceof Error ? undefined : a?.content).to.eq("A");
         expect(b).to.eq(failure);
         await waitForStore(cache, "b-supp");

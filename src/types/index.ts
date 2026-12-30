@@ -1,5 +1,6 @@
 // The files in this directory hold types defining the contract between the
-// various components that make up the caching system.
+// various components that make up the caching system, plus the runtime values
+// those types key on (`coveredTypes`, `components`).
 //
 // Those that are meant to be public are re-exported below.
 export type { CacheSpec, ContentForId, SpecForId } from "./00_CacheSpec.js";
@@ -28,12 +29,16 @@ export type {
   ProducerResultResourceObject,
   Vary,
 } from "./04_ProducerResult.js";
-export type {
-  FailedPrimaryProducerResult,
-  ProducerCallOptions,
-  RequestPairedProducer,
-  RequestPairedProducerResult,
-} from "./05_RequestPairedProducer.js";
+export {
+  coveredTypes,
+  type BulkResourceTypeProducer,
+  type CoveringBulkProducer,
+  type CoveringProducer,
+  type FailedPrimaryProducerResult,
+  type RequestPairedProducerResult,
+  type ProducerCallOptions,
+  type ResourceTypeProducer,
+} from "./05_Producer.js";
 export type {
   Entry,
   EntryForId,
@@ -53,5 +58,5 @@ export type {
   StoreEntryResult,
   StoreGetManyRequest,
   StoreGetManyResult,
-} from "./06_Store.js";
-export { components, type ComponentName, type Logger } from "./07_Logger.js";
+} from "./07_Store.js";
+export { components, type ComponentName, type Logger } from "./08_Logger.js";

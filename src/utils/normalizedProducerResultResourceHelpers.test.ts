@@ -271,7 +271,11 @@ describe("NormalizedProducerResultResourceHelpers", () => {
         const entry = dummyEntryData(
           {
             freshUntilAge: 1,
-            maxStale: { withoutRevalidation: 0, whileRevalidate: 2, ifError: 4 },
+            maxStale: {
+              withoutRevalidation: 0,
+              whileRevalidate: 2,
+              ifError: 4,
+            },
           },
           0,
           {},

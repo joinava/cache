@@ -1,6 +1,9 @@
-import { chunk } from "es-toolkit";
-import { sortCooperatively } from "../../utils/cooperative.js";
-import { timeSlicedMap, timeSlicedForEach } from "../../utils/time-slicing.js";
+import { chunk, groupBy, partition } from "es-toolkit";
+import {
+  timeSlicedSort,
+  timeSlicedMap,
+  timeSlicedForEach,
+} from "@zingage/scheduling";
 import type { ColumnType, PostgresPool, RawBuilder, SqlBool } from "kysely";
 import { Kysely, PostgresDialect, sql } from "kysely";
 import type { Tagged } from "type-fest";
@@ -18,17 +21,17 @@ import type { AnyValidators } from "../../types/02_Validators.js";
 import type {
   Entry,
   JsonifiedEntry,
-  NormalizedParams,
   NormalizedVary,
 } from "../../types/06_Normalization.js";
 import type {
   StoreEntryResult,
+  StoreOperations,
+  BulkStoreReader,
   StoreGetManyResult,
-} from "../../types/06_Store.js";
+} from "../../types/07_Store.js";
 import type {
   EntryForId,
   Logger,
-  Store,
   StoreEntryInput,
   StoreGetManyRequest,
   Vary,
@@ -41,6 +44,8 @@ import {
   validatorsAsStored,
 } from "../../utils/normalizedProducerResultResourceHelpers.js";
 import {
+  asError,
+  CacheContractError,
   defaultLoggersByComponent,
   jsonStringify,
   keepMaxPerGroupCooperatively,
@@ -247,11 +252,11 @@ function varyMatchesParamsSql(
  *
  * Expiry: `store` records each row's expiry time in the `expires_at` column,
  * computed from the entry's `maxStoreForSeconds` with the database clock.
- * `get` and `getMany` never return expired rows, whether or not a sweep has
+ * `getMany` never returns expired rows, whether or not a sweep has
  * deleted them yet. A sweep deletes expired rows:
  *
  * - Each store instance runs at most one sweep per `intervalSeconds`. Any
- *   `get`, `getMany` or `store` call can start it. The call does not wait
+ *   `getMany` or `store` call can start it. The call does not wait
  *   for the sweep. A failed sweep is logged and does not fail the call.
  * - A sweep deletes in batches of `batchSize` rows. When a batch is full, it
  *   runs another, up to `maxBatches` batches per sweep.
@@ -283,16 +288,18 @@ function varyMatchesParamsSql(
  * ```
  *
  * `getMany` reads up to {@link MAX_REQUESTS_PER_GET_MANY_QUERY} requests in one
- * round trip (see its docs), so
- * a caller with many ids should use it, or a `Cache` with `batchReads`, rather
- * than many concurrent `get` calls: each `get` is its own query and holds its
- * own pool connection.
+ * round trip (see its docs). Cache accumulates scalar reads into this bulk
+ * primitive by default. Larger request sets use sequential SQL chunks.
  */
 export default class PostgresStore<
   Spec extends PostgresStoreCompatibleSpec = PostgresStoreCompatibleSpec,
   Validators extends AnyValidators = AnyValidators,
   Params extends PostgresStoreSupportedParams = PostgresStoreSupportedParams,
-> implements Store<Spec, Validators, Params> {
+>
+  implements
+    StoreOperations<Spec, Validators, Params>,
+    BulkStoreReader<Spec, Validators, Params>
+{
   /** Object containing info about the schema and table name */
   private readonly tableNameData: {
     schemaName: string;
@@ -310,7 +317,7 @@ export default class PostgresStore<
   private runningSweep: Promise<void> | undefined;
   /**
    * Background work that no caller waits for: the sweep and the index build
-   * for existing tables. `close()` waits for it.
+   * for existing tables. {@link close} waits for it.
    */
   private readonly backgroundTasks = new Set<Promise<void>>();
 
@@ -363,73 +370,21 @@ export default class PostgresStore<
     this.ensureInitializedPromise.catch(() => undefined);
   }
 
-  async get<Id extends Spec["id"]>(
-    id: Id,
-    params: Readonly<NormalizedParams<Params>>,
-    options?: { signal?: AbortSignal },
-  ): Promise<EntryForId<Spec, Validators, Params, Id>[]> {
-    const signal = options?.signal;
-    signal?.throwIfAborted();
-
-    this.logTrace("querying for entries with id and params", {
-      id,
-      params,
-    });
-    this.maybeStartSweep();
-    await this.ensureInitializedPromise;
-
-    signal?.throwIfAborted();
-
-    const result = await this.db
-      .selectFrom(this.tableName)
-      .where("resource_id", "=", id)
-      .where(
-        varyMatchesParamsSql(
-          sql.ref("vary"),
-          sql`${jsonStringify(params)}::jsonb`,
-        ),
-      )
-      .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
-      .select(["resource_id", "entry"])
-      .execute();
-
-    signal?.throwIfAborted();
-
-    const entries = result
-      .filter((row) => row.resource_id === id)
-      .map((it) =>
-        this.deserializeEntry(
-          it.entry satisfies TableEntry<
-            Spec,
-            Validators,
-            Params,
-            Spec["id"]
-          > as unknown as TableEntry<Spec, Validators, Params, Id>,
-        ),
-      );
-
-    // SQL text binding can replace lone surrogates. Accept only exact IDs,
-    // including the ID in the persisted entry.
-    const matchingEntries = entries.filter((entry) => entry.id === id);
-    this.logTrace("returning entries from postgres query", matchingEntries);
-    return matchingEntries;
-  }
-
   /**
    * Joins indexed requests against stored rows and filters variants in SQL
-   * using the same predicate as get(). Only matching payloads reach Node.
+   * with the shared variant predicate. Only matching payloads reach Node.
    * Chunks run sequentially, at most 1,000 requests / 3,000 parameters each;
    * they do not share a transaction or snapshot. Duplicates retain separate
    * result slots and may transfer the same matching payload more than once.
-   * Like get(), params not representable as JSONB reject the query. A failure
-   * rejects the entire getMany call, including results of earlier chunks.
+   * Encoding and decoding failures affect their request slots. Failed SQL
+   * chunks affect their own slots; subsequent chunks still run without retries.
    */
   async getMany<
     const Reqs extends readonly StoreGetManyRequest<Spec, Params>[],
   >(
     requests: Reqs,
     options?: { signal?: AbortSignal },
-  ): Promise<StoreGetManyResult<Spec, Reqs, Validators, Params, never>> {
+  ): Promise<StoreGetManyResult<Spec, Reqs, Validators, Params>> {
     const signal = options?.signal;
     signal?.throwIfAborted();
 
@@ -439,7 +394,7 @@ export default class PostgresStore<
     this.maybeStartSweep();
 
     if (requests.length === 0) {
-      return [] as StoreGetManyResult<Spec, Reqs, Validators, Params, never>;
+      return [] as StoreGetManyResult<Spec, Reqs, Validators, Params>;
     }
 
     await this.ensureInitializedPromise;
@@ -451,52 +406,104 @@ export default class PostgresStore<
       resource_id: string;
       entry: TableEntry<Spec, Validators, Params>;
     };
-    const rowBatches: RequestRow[][] = [];
+    type ReadResult = Entry<Spec, Validators, Params>[] | Error;
+
+    const readChunk = async (
+      requestsChunk: readonly StoreGetManyRequest<Spec, Params>[],
+      offset: number,
+    ): Promise<ReadResult[]> => {
+      signal?.throwIfAborted();
+
+      const encoded = requestsChunk.map(({ id, params }, index) => {
+        const requestIndex = offset + index;
+        try {
+          return {
+            requestIndex,
+            value: sql`(${requestIndex}::integer, ${id}::text, ${jsonStringify(params)}::jsonb)`,
+          };
+        } catch (error) {
+          return asError(error);
+        }
+      });
+
+      const [encodingFailures, queryRequests] = partition(
+        encoded,
+        (value): value is Error => value instanceof Error,
+      );
+      if (queryRequests.length === 0) return encodingFailures;
+
+      const values = sql.join(queryRequests.map(({ value }) => value));
+      const rows = await (async () => {
+        try {
+          const batch =
+            await sql<RequestRow>`select r.request_index, t.resource_id, t.entry
+            from ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} as t
+            inner join (values ${values}) as r(request_index, resource_id, params)
+              on t.resource_id = r.resource_id
+            where ${varyMatchesParamsSql(sql.ref("t.vary"), sql.ref("r.params"))}
+              and not ${isExpiredSql(sql.ref("t.expires_at"))}
+          `.execute(this.db);
+          return batch.rows;
+        } catch (failure) {
+          signal?.throwIfAborted();
+          return asError(failure);
+        }
+      })();
+      if (rows instanceof Error) {
+        return encoded.map((value) => (value instanceof Error ? value : rows));
+      }
+
+      signal?.throwIfAborted();
+
+      // Every returned row must belong to a slot included in this query.
+      const expectedIndices = new Set(
+        queryRequests.map(({ requestIndex }) => requestIndex),
+      );
+      if (rows.some((row) => !expectedIndices.has(row.request_index))) {
+        throw new CacheContractError(
+          "Postgres returned an unexpected request index",
+        );
+      }
+
+      const rowsByRequest = groupBy(rows, (row) => row.request_index);
+
+      return encoded.map((value, index): ReadResult => {
+        if (value instanceof Error) return value;
+
+        const request = requestsChunk[index]!;
+        try {
+          // SQL bindings can replace lone surrogates. A different SQL key or
+          // persisted ID is a miss, even if Postgres considered it a match.
+          return (rowsByRequest[value.requestIndex] ?? []).flatMap((row) => {
+            if (row.resource_id !== request.id) return [];
+
+            const entry = this.deserializeEntry(row.entry);
+            return entry.id === request.id ? [entry] : [];
+          });
+        } catch (failure) {
+          // One invalid variant invalidates the complete request result.
+          return asError(failure);
+        }
+      });
+    };
+
+    // Keep SQL chunks sequential; ordinary failures become slots, allowing
+    // later chunks to run without retries or increased concurrency.
+    const results: ReadResult[][] = [];
     for (const [batchIndex, requestsChunk] of chunk(
       requests,
       MAX_REQUESTS_PER_GET_MANY_QUERY,
     ).entries()) {
-      signal?.throwIfAborted();
-      const offset = batchIndex * MAX_REQUESTS_PER_GET_MANY_QUERY;
-      const values = sql.join(
-        requestsChunk.map(
-          ({ id, params }, index) =>
-            sql`(${offset + index}::integer, ${id}::text, ${jsonStringify(params)}::jsonb)`,
+      results.push(
+        await readChunk(
+          requestsChunk,
+          batchIndex * MAX_REQUESTS_PER_GET_MANY_QUERY,
         ),
       );
-      const batch =
-        await sql<RequestRow>`select r.request_index, t.resource_id, t.entry
-        from ${sql.id(this.tableNameData.schemaName, this.tableNameData.tableName)} as t
-        inner join (values ${values}) as r(request_index, resource_id, params)
-          on t.resource_id = r.resource_id
-        where ${varyMatchesParamsSql(sql.ref("t.vary"), sql.ref("r.params"))}
-          and not ${isExpiredSql(sql.ref("t.expires_at"))}
-      `.execute(this.db);
-      signal?.throwIfAborted();
-      rowBatches.push(batch.rows);
     }
-    const rows = rowBatches.flat();
 
-    // SQL text binding can replace lone surrogates. Require exact IDs in
-    // both the SQL key and persisted entry before grouping the matches.
-    const entriesByRequest = Map.groupBy(
-      rows.flatMap((row) => {
-        const id = requests[row.request_index]!.id;
-        if (row.resource_id !== id) return [];
-        const entry = this.deserializeEntry(row.entry);
-        return entry.id === id
-          ? [{ requestIndex: row.request_index, entry }]
-          : [];
-      }),
-      ({ requestIndex }) => requestIndex,
-    );
-    // Map the original requests, so duplicates retain their own slots and
-    // misses (including discarded ID collisions) always produce [], never undefined.
-    const results = requests.map((_, index) =>
-      (entriesByRequest.get(index) ?? []).map(({ entry }) => entry),
-    );
-
-    return results as StoreGetManyResult<Spec, Reqs, Validators, Params, never>;
+    // Preserve duplicate slots and misses in the original request order.
+    return results.flat() as StoreGetManyResult<Spec, Reqs, Validators, Params>;
   }
 
   async store(
@@ -531,7 +538,7 @@ export default class PostgresStore<
     // concurrent calls whose batches share >= 2 slots in DIFFERENT orders
     // could otherwise deadlock (each holding a row the other is waiting on).
     // With a consistent order, the later call just waits for the earlier one.
-    const rows = await sortCooperatively(
+    const rows = await timeSlicedSort(
       await timeSlicedMap(deduped, ({ it }) => {
         return {
           resource_id: it.entry.id,
@@ -558,18 +565,29 @@ export default class PostgresStore<
     const readOldAndUpsert = (batch: typeof rows) =>
       this.db
         .with("old", (db) =>
-          db.selectFrom([
-            this.tableName,
-            // One function call instead of one `entry -> 'key'` per field:
-            // Postgres decompresses a large entry again for every `->`.
-            sql<StoredEntryForComparison>`jsonb_to_record(${sql.ref("entry")})`.as<"old_entry">(
-              sql`old_entry(validators jsonb, "date" text, "initialAge" float8)`,
-            ),
-          ])
-            .where((eb) => eb.or(batch.map((row) => eb.and([
-              eb("resource_id", "=", row.resource_id),
-              eb("vary", "=", sql<Readonly<NormalizedVary<Params>>>`${row.vary}::jsonb`),
-            ]))))
+          db
+            .selectFrom([
+              this.tableName,
+              // One function call instead of one `entry -> 'key'` per field:
+              // Postgres decompresses a large entry again for every `->`.
+              sql<StoredEntryForComparison>`jsonb_to_record(${sql.ref("entry")})`.as<"old_entry">(
+                sql`old_entry(validators jsonb, "date" text, "initialAge" float8)`,
+              ),
+            ])
+            .where((eb) =>
+              eb.or(
+                batch.map((row) =>
+                  eb.and([
+                    eb("resource_id", "=", row.resource_id),
+                    eb(
+                      "vary",
+                      "=",
+                      sql<Readonly<NormalizedVary<Params>>>`${row.vary}::jsonb`,
+                    ),
+                  ]),
+                ),
+              ),
+            )
             // An expired row is not live, so the new entry is compared as
             // "is-new". The upsert below replaces the expired row.
             .where(sql<SqlBool>`not ${isExpiredSql(sql.ref("expires_at"))}`)
@@ -582,14 +600,18 @@ export default class PostgresStore<
             ]),
         )
         .with("upsert", (db) =>
-          db.insertInto(this.tableName).values(batch)
-            .onConflict((oc) => oc.columns(["resource_id", "vary"])
-              .doUpdateSet((eb) => ({
+          db
+            .insertInto(this.tableName)
+            .values(batch)
+            .onConflict((oc) =>
+              oc.columns(["resource_id", "vary"]).doUpdateSet((eb) => ({
                 entry: eb.ref("excluded.entry"),
                 expires_at: eb.ref("excluded.expires_at"),
-              }))),
+              })),
+            ),
         )
-        .selectFrom("old").selectAll("old");
+        .selectFrom("old")
+        .selectAll("old");
     const batchSize = 1_000;
     // Keep the one-statement fast path for ordinary small cache writes.
     const oldRows = (await (
@@ -601,7 +623,9 @@ export default class PostgresStore<
             // Each batch reads only its own slots before replacing them.
             for (let start = 0; start < rows.length; start += batchSize) {
               const result = await trx.executeQuery<OldRow>(
-                readOldAndUpsert(rows.slice(start, start + batchSize)).compile(),
+                readOldAndUpsert(
+                  rows.slice(start, start + batchSize),
+                ).compile(),
               );
               previous.push(...result.rows);
             }
@@ -619,10 +643,7 @@ export default class PostgresStore<
     // Build comparison metadata after the transaction releases its connection.
     const oldBySlot = new Map<string, StoredEntryForComparison>();
     await timeSlicedForEach(oldRows, (row) => {
-      oldBySlot.set(
-        this.slotKey({ id: row.resource_id, vary: row.vary }),
-        row,
-      );
+      oldBySlot.set(this.slotKey({ id: row.resource_id, vary: row.vary }), row);
     });
 
     // Map back onto the full input order; every input that isn't a winner (a
@@ -731,7 +752,7 @@ export default class PostgresStore<
     );
   }
 
-  /** Tracks a promise that never rejects, for `close()`. */
+  /** Tracks a promise that never rejects, for {@link close}. */
   private trackBackgroundTask(task: Promise<void>): void {
     this.backgroundTasks.add(task);
     void task.finally(() => this.backgroundTasks.delete(task));
@@ -792,8 +813,8 @@ export default class PostgresStore<
     }
   }
 
-  async [Symbol.asyncDispose](): Promise<void> {
-    return this.close();
+  async [Symbol.asyncDispose]() {
+    await this.close();
   }
 
   private getTableNameData(schemaName: string, tableName: string) {
@@ -844,9 +865,12 @@ export default class PostgresStore<
           ) {
             throw error;
           }
-          this.logWarn("initialization timed out waiting for a lock; retrying", {
-            attempt,
-          });
+          this.logWarn(
+            "initialization timed out waiting for a lock; retrying",
+            {
+              attempt,
+            },
+          );
           await new Promise((resolve) =>
             setTimeout(resolve, INIT_RETRY_DELAY_MS),
           );
@@ -984,7 +1008,9 @@ export default class PostgresStore<
     db: Kysely<CacheTables<Spec, Validators, Params>>,
     name: string,
   ): Promise<boolean> {
-    const { rows } = await sql<{ exists: boolean }>`select ${this.regclassSql(name)} is not null as exists`.execute(db);
+    const { rows } = await sql<{
+      exists: boolean;
+    }>`select ${this.regclassSql(name)} is not null as exists`.execute(db);
     return rows[0]!.exists;
   }
 
@@ -1058,9 +1084,7 @@ export default class PostgresStore<
             where expires_at is not null`.execute(conn);
           this.logInfo("built expires_at index", { index });
         } finally {
-          await sql`select pg_advisory_unlock(${lockKey})`.execute(
-            conn,
-          );
+          await sql`select pg_advisory_unlock(${lockKey})`.execute(conn);
         }
       });
     } catch (error) {
@@ -1098,6 +1122,12 @@ export default class PostgresStore<
       AnyParams
     >;
 
+    const date = parseDateString(
+      _.date satisfies string as unknown as DateString,
+    );
+    if (!Number.isFinite(date.getTime())) {
+      throw new Error("Invalid cached entry date");
+    }
     return {
       id: _.id,
       content: _.content,
@@ -1105,7 +1135,7 @@ export default class PostgresStore<
       validators: _.validators satisfies AnyValidators as Partial<Validators>,
       directives: restoreInfinityInDirectives(_.directives),
       initialAge: _.initialAge,
-      date: parseDateString(_.date satisfies string as unknown as DateString),
+      date,
     } satisfies Entry<
       PostgresStoreCompatibleSpec,
       Validators,

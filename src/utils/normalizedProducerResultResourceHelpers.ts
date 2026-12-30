@@ -12,7 +12,7 @@ import type {
   NormalizedProducerMaxStale,
   NormalizedProducerResultResource,
 } from "../types/06_Normalization.js";
-import type { StoreEntryResult } from "../types/06_Store.js";
+import type { StoreEntryResult } from "../types/07_Store.js";
 import { normalizeConsumerMaxStale } from "./normalization.js";
 
 type AnyNormalizedProducerResultResource = NormalizedProducerResultResource<

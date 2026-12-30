@@ -1,4 +1,3 @@
-import { PendingPromisesTracker } from "@zingage/scheduling";
 import { fileURLToPath } from "node:url";
 import { Piscina } from "piscina";
 import type {
@@ -16,25 +15,30 @@ import type { AnyValidators } from "../../types/02_Validators.js";
 import type {
   Entry,
   JsonifiedEntry,
-  NormalizedParams,
   NormalizedVary,
 } from "../../types/06_Normalization.js";
 import type {
+  StoreOperations,
+  BulkStoreReader,
   StoreEntryResult,
   StoreGetManyResult,
-} from "../../types/06_Store.js";
+} from "../../types/07_Store.js";
 import type {
   EntryForId,
   Logger,
-  Store,
   StoreEntryInput,
   StoreGetManyRequest,
   Vary,
 } from "../../types/index.js";
 import { restoreInfinityInDirectives } from "../../utils/normalization.js";
 import { birthDate } from "../../utils/normalizedProducerResultResourceHelpers.js";
-import { keepMaxPerGroup } from "../../utils/utils.js";
+import {
+  asError,
+  CacheContractError,
+  keepMaxPerGroup,
+} from "../../utils/utils.js";
 import { resultVariantKey } from "../../utils/varyHelpers.js";
+import { PendingPromisesTracker } from "@zingage/scheduling";
 import type {
   ReadWorkerRequestInput,
   WorkerEntryJson,
@@ -70,7 +74,11 @@ export default class SqliteStore<
   Spec extends SqliteStoreCompatibleSpec = SqliteStoreCompatibleSpec,
   Validators extends AnyValidators = AnyValidators,
   Params extends SqliteStoreSupportedParams = SqliteStoreSupportedParams,
-> implements Store<Spec, Validators, Params> {
+>
+  implements
+    StoreOperations<Spec, Validators, Params>,
+    BulkStoreReader<Spec, Validators, Params>
+{
   readonly #fallbackDeleteAfter: number;
   readonly #log: Logger;
   readonly #writerPool: Piscina<
@@ -82,10 +90,9 @@ export default class SqliteStore<
     WorkerResultForRequest<ReadWorkerRequestInput>
   >;
 
+  readonly #pending = new PendingPromisesTracker();
   #status: "open" | "closing" | "closed" = "open";
   #closePromise: Promise<void> | undefined;
-  /** Every worker task, including lazy cleanup. */
-  readonly #operations = new PendingPromisesTracker();
   #lazyCleanupPromise: Promise<void> | undefined;
   #lastLazyCleanupAt = 0;
 
@@ -149,55 +156,57 @@ export default class SqliteStore<
     });
   }
 
-  public async get<Id extends Spec["id"]>(
-    id: Id,
-    params: Readonly<NormalizedParams<Params>>,
-    options?: { signal?: AbortSignal },
-  ): Promise<EntryForId<Spec, Validators, Params, Id>[]> {
-    options?.signal?.throwIfAborted();
-
-    const entries = await this.#read({
-      type: "get",
-      id,
-      params,
-    });
-
-    options?.signal?.throwIfAborted();
-    this.#scheduleLazyCleanup();
-    // The SQL key can lose lone surrogates, while entry JSON preserves them.
-    // Check the persisted ID too, so a colliding well-formed ID cannot hit.
-    return entries
-      .map((entry) => this.#deserializeEntry<Id>(entry))
-      .filter((entry) => entry.id === id);
-  }
-
   public async getMany<
     const Reqs extends readonly StoreGetManyRequest<Spec, Params>[],
   >(
     requests: Reqs,
     options?: { signal?: AbortSignal },
-  ): Promise<StoreGetManyResult<Spec, Reqs, Validators, Params, never>> {
+  ): Promise<StoreGetManyResult<Spec, Reqs, Validators, Params>> {
     options?.signal?.throwIfAborted();
 
-    const entries = await this.#read({
-      type: "getMany",
-      requests: requests.map(({ id, params }) => ({ id, params })),
-    });
+    if (requests.length === 0) {
+      return [] as StoreGetManyResult<Spec, Reqs, Validators, Params>;
+    }
 
-    options?.signal?.throwIfAborted();
-    this.#scheduleLazyCleanup();
-    return entries.map((requestEntries, index) =>
-      requestEntries
-        .map((entry) => this.#deserializeEntry<Spec["id"]>(entry))
-        .filter((entry) => entry.id === requests[index]!.id),
-    ) satisfies EntryForId<Spec, Validators, Params, Spec["id"]>[][] as {
-      -readonly [K in keyof Reqs]: EntryForId<
-        Spec,
-        Validators,
-        Params,
-        Reqs[K]["id"]
-      >[];
-    };
+    const cancelled = new Int32Array(
+      new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT),
+    );
+    const onAbort = () => Atomics.store(cancelled, 0, 1);
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      const entries = await this.#read({
+        type: "getMany",
+        requests: requests.map(({ id, params }) => ({ id, params })),
+        cancelled,
+      });
+
+      options?.signal?.throwIfAborted();
+      if (entries.length !== requests.length) {
+        throw new CacheContractError("SQLite returned an invalid result count");
+      }
+
+      this.#scheduleLazyCleanup();
+
+      return entries.map((requestEntries, index) => {
+        if (requestEntries instanceof Error) return requestEntries;
+
+        try {
+          // Check persisted IDs because SQL text binding can replace lone surrogates.
+          // Entry JSON preserves them, so a colliding well-formed ID cannot hit.
+          return requestEntries
+            .map((entry) => this.#deserializeEntry<Spec["id"]>(entry))
+            .filter((entry) => entry.id === requests[index]!.id);
+        } catch (failure) {
+          return asError(failure);
+        }
+      }) as StoreGetManyResult<Spec, Reqs, Validators, Params>;
+    } catch (error) {
+      options?.signal?.throwIfAborted();
+      throw error;
+    } finally {
+      options?.signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   public async store(
@@ -237,14 +246,13 @@ export default class SqliteStore<
   async #closeGracefully(): Promise<void> {
     this.#status = "closing";
 
-    // Drain first: Piscina's own close() has a deadline and abandons the tasks
-    // that are still running then.
-    await this.#operations.drain();
+    // Drain first: Piscina.close has an implicit deadline and may abandon work.
+    await this.#pending.drain();
 
     const failures: unknown[] = [];
     try {
-      // Piscina has no worker shutdown hook that it awaits. Close the writer
-      // explicitly, because it must checkpoint the WAL.
+      // Piscina does not expose a worker shutdown hook that it awaits. Close
+      // the writer explicitly because it must checkpoint the WAL.
       await this.#write(
         { type: "close", checkpoint: true },
         { allowWhenClosing: true },
@@ -253,8 +261,7 @@ export default class SqliteStore<
       failures.push(error);
     }
 
-    // No accepted task remains, so this only ends idle workers. That also
-    // releases the read connections.
+    // No accepted tasks remain. Termination releases every read connection.
     const pools = await Promise.allSettled([
       this.#readPool.destroy(),
       this.#writerPool.destroy(),
@@ -342,6 +349,11 @@ export default class SqliteStore<
       AnyParams
     >;
 
+    const date = parseDateString(_.date satisfies string as DateString);
+    if (!Number.isFinite(date.getTime())) {
+      throw new Error("Invalid cached entry date");
+    }
+
     return {
       id: _.id,
       content: _.content,
@@ -349,7 +361,7 @@ export default class SqliteStore<
       validators: _.validators satisfies AnyValidators as Partial<Validators>,
       directives: restoreInfinityInDirectives(_.directives),
       initialAge: _.initialAge,
-      date: parseDateString(_.date satisfies string as DateString),
+      date,
     } satisfies Entry<
       SqliteStoreCompatibleSpec,
       Validators,
@@ -393,9 +405,9 @@ export default class SqliteStore<
       return Promise.reject(new Error("SqliteStore is closed"));
     }
 
-    return this.#operations.track(
-      this.#writerPool.run(message) as Promise<WorkerResultForRequest<Message>>,
-    );
+    return this.#pending.track(this.#writerPool.run(message)) as Promise<
+      WorkerResultForRequest<Message>
+    >;
   }
 
   #read<const Message extends ReadWorkerRequestInput>(
@@ -405,9 +417,9 @@ export default class SqliteStore<
       return Promise.reject(new Error("SqliteStore is closed"));
     }
 
-    return this.#operations.track(
-      this.#readPool.run(message) as Promise<WorkerResultForRequest<Message>>,
-    );
+    return this.#pending.track(this.#readPool.run(message)) as Promise<
+      WorkerResultForRequest<Message>
+    >;
   }
 }
 
