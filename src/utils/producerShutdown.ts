@@ -113,12 +113,13 @@ export class ProducerShutdown {
 
   /**
    * Turns a wrapper's inner function into its public one: calls are rejected
-   * once `close()` was called, and `close()` waits for the accepted ones.
+   * once `close()` was called, and `close()` waits for the accepted ones. The
+   * result keeps the whole type of `call`, including any overloads.
    */
-  guard<Args extends unknown[], Result>(
-    call: (...args: Args) => Promise<Result>,
+  guard<F extends (...args: never[]) => Promise<unknown>>(
+    call: F,
     disposeTimeoutMs = DEFAULT_DISPOSE_TIMEOUT_MS,
-  ): ((...args: Args) => Promise<Result>) & WrappedProducerLifecycle {
+  ): F & WrappedProducerLifecycle {
     const isTimerDelay =
       Number.isInteger(disposeTimeoutMs) &&
       disposeTimeoutMs >= 0 &&
@@ -129,7 +130,7 @@ export class ProducerShutdown {
       );
     }
 
-    const guarded = (...args: Args): Promise<Result> =>
+    const guarded = (...args: never[]): Promise<unknown> =>
       this.#closing === undefined
         ? this.operations.track(call(...args))
         : Promise.reject(
@@ -138,7 +139,10 @@ export class ProducerShutdown {
             ),
           );
 
-    return Object.assign(guarded, {
+    // SAFETY: `guarded` passes its arguments to `call` and returns the promise
+    // that `call` returned, or one that rejects. So each call signature of `F`
+    // also describes `guarded`.
+    return Object.assign(guarded as F, {
       close: (options?: CloseOptions) => this.#close(options?.signal),
       [Symbol.asyncDispose]: () =>
         this.#close(
