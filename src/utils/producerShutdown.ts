@@ -154,21 +154,20 @@ export class ProducerShutdown {
       if (this.#cutWorkOff) throw this.#cutoff.signal.reason;
     })();
 
-    const closing = this.#closing;
-    if (signal === undefined) return closing;
+    if (signal === undefined) return this.#closing;
 
     const cutOff = () => {
       this.#cutoff.abort(signal.reason);
     };
     if (signal.aborted) {
       cutOff();
-      return closing;
+      return this.#closing;
     }
     signal.addEventListener("abort", cutOff, { once: true });
     const stopListening = () => {
       signal.removeEventListener("abort", cutOff);
     };
-    void closing.then(stopListening, stopListening);
-    return closing;
+    void this.#closing.then(stopListening, stopListening);
+    return this.#closing;
   }
 }

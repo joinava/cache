@@ -7,14 +7,17 @@ import type {
   ProducerResultResourceObject,
 } from "./04_ProducerResult.js";
 
-/** What a wrapper passes to every producer call, after the request(s). */
+/** The options of one producer call, which follow the request(s). */
 export type ProducerCallOptions = {
   /**
-   * Belongs to this producer call. It aborts if the signal passed to the
-   * wrapper's `close()` does while the call runs, and never for any other
-   * reason. The wrapper then stops waiting for the call and
-   * drops its result, so a producer can pass this signal on (for example, to
-   * `fetch`) to stop work that nobody will use.
+   * Tells the producer to stop: when it aborts, nobody will use the result.
+   * Abort the work then, or pass the signal on to what does the work (for
+   * example, `fetch`). A producer that ignores it is still correct, but its
+   * work continues for nothing.
+   *
+   * Code that calls a producer directly decides when to abort. The wrappers
+   * abort it only if a `close()` deadline cuts the call off, never because one
+   * of their callers aborted.
    */
   readonly signal: AbortSignal;
 };
